@@ -1,0 +1,49 @@
+name: swift test
+
+# Manual only: this is here to check a branch before a pull request, not to run on every push.
+# TVCore is a SwiftPM package, so this builds the two vendored frameworks it links and runs
+# `swift test`; it does not build the app targets, which need the Java host, Node and xcodegen.
+#
+# Why it exists: contributors on Windows cannot run `swift test`, and this repository's CI does
+# not build the app. This is the cheapest way to get a real compiler over a change.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    # Xcode 26 needs macOS Tahoe; macos-15 carries Xcode 16, so ask for the newest runner.
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      # Both frameworks are built from source here: Vendor/FFmpeg and Vendor/LibASS are symlinks
+      # into build/, which is not committed, so a fresh checkout has nothing to link.
+      # Each script caches by its own recipe hash, so a cache hit skips the build.
+      - name: Cache FFmpeg
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/tvbox-ffmpeg
+          key: ffmpeg-${{ runner.os }}-${{ hashFiles('Scripts/build-apple-ffmpeg.sh') }}
+
+      - name: Cache LibASS
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/tvbox-libass
+          key: libass-${{ runner.os }}-${{ hashFiles('Scripts/build-apple-libass.sh') }}
+
+      - name: Build FFmpeg
+        run: Scripts/build-apple-ffmpeg.sh
+
+      - name: Build LibASS
+        run: Scripts/build-apple-libass.sh
+
+      - name: swift test
+        run: swift test --no-parallel
