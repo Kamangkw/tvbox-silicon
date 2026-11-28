@@ -12,8 +12,9 @@ on:
 
 jobs:
   test:
-    # Xcode 26 needs macOS Tahoe; macos-15 carries Xcode 16, so ask for the newest runner.
-    runs-on: macos-15
+    # Xcode 26 needs macOS Tahoe, and its Swift 6.2 accepts code 6.1 rejects (AVFoundation's
+    # non-sendable results in UngroupedAudio). macos-15 carries Xcode 16.4, so ask for 26.
+    runs-on: macos-26
     timeout-minutes: 45
 
     steps:
