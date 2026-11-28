@@ -1,0 +1,27 @@
+# Orca workspace setup for this checkout.
+#
+# AGENTS.md asks every agent to pull before it builds: a build from an out-of-date tree
+# ships without upstream's fixes and has to be rebuilt and notarized again. That check
+# belongs at the moment a workspace is made, so this runs on every new Orca workspace.
+#
+# It never fails the workspace: a missing `upstream` remote, no network, or a detached
+# HEAD only prints a line. Setup runs before an agent starts, so a hang here would hold
+# the workspace, hence the short timeouts.
+scripts:
+  setup: |
+    set -u
+    if ! git remote get-url upstream >/dev/null 2>&1; then
+      echo "orca setup: no 'upstream' remote; skipping the pull check."
+      exit 0
+    fi
+    if ! git fetch --quiet --depth=1 upstream main 2>/dev/null; then
+      echo "orca setup: could not reach upstream; skipping the pull check."
+      exit 0
+    fi
+    if git merge-base --is-ancestor upstream/main HEAD 2>/dev/null; then
+      echo "orca setup: up to date with upstream/main."
+    else
+      behind=$(git rev-list --count HEAD..upstream/main 2>/dev/null || echo "?")
+      echo "orca setup: WARNING — this branch is $behind commit(s) behind upstream/main."
+      echo "orca setup: AGENTS.md asks for a pull before building or releasing."
+    fi
