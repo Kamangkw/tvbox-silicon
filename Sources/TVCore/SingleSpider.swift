@@ -62,6 +62,16 @@ public enum ImportedFiles {
         #endif
     }
 
+    /// Which of several picked files are added as subscriptions. With a subscription among them (a JSON, a playlist),
+    /// only the first one is: scripts picked alongside it are its supporting files, which a bare `api` like `视频.js`
+    /// needs beside it (#2902). Picked on their own, every script is a spider of its own (#4408).
+    public static func subscriptions(among files: [URL]) -> [URL] {
+        if let subscription = files.first(where: { !isScript($0) }) { return [subscription] }
+        return files
+    }
+
+    static func isScript(_ file: URL) -> Bool { ["js", "py"].contains(file.pathExtension.lowercased()) }
+
     /// Copies a picked file in, replacing an earlier copy of the same name, and returns its address.
     public static func add(_ file: URL) throws -> URL {
         let name = file.lastPathComponent.replacingOccurrences(of: "/", with: "_").trimmingCharacters(in: CharacterSet(charactersIn: ". "))
@@ -92,6 +102,21 @@ public enum ImportedFiles {
     }
 
     public static func isImported(_ address: String) -> Bool { URL(string: address)?.host()?.lowercased() == host }
+
+    /// The names of the files here, sorted (the assistant's script tools, App/Agent/Tools).
+    public static func names() -> [String] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        return names.filter { !$0.hasPrefix(".") }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    /// The copy named `name`, straight in the folder; nil for a name that would reach outside it.
+    public static func file(named name: String) -> URL? {
+        guard !name.isEmpty, !name.hasPrefix("."), !name.contains("/"), !name.contains("\\") else { return nil }
+        return directory.appending(path: name)
+    }
+
+    /// The address a subscription or source uses for the copy named `name`.
+    public static func address(named name: String) -> URL { address(name) }
 
     static func address(_ name: String) -> URL {
         var components = URLComponents()

@@ -4,7 +4,7 @@ import Observation
 @MainActor @Observable public final class SearchModel {
     public var draft = ""
     public var selectedSource: String?
-    public var results: [SearchSourceResult] = []
+    public var results: [SearchSourceResult] = [] { didSet { revision &+= 1 } }
     public private(set) var activeSources: [SearchSourceActivity] = []
     /// Sources this search has yet to ask, in the order it asks them; each leaves the list as it starts.
     public private(set) var waitingSources: [Site] = []
@@ -27,7 +27,7 @@ import Observation
     /// every result, the source chips) and scrolling a long list stuttered (#910). Nothing has to redraw when it changes.
     @ObservationIgnored public var scrollID: String?
     /// Later result pages, in the order they arrived, so the grid only ever grows at its end.
-    public private(set) var batches: [SearchBatch] = []
+    public private(set) var batches: [SearchBatch] = [] { didSet { revision &+= 1 } }
     public private(set) var loadingMore = false
     /// The next page to ask each source for; `Int.max` once a source has no more.
     private var nextPage: [String: Int] = [:]
@@ -39,10 +39,30 @@ import Observation
     /// Changes only with a new search, unlike `generation`, which pausing also changes.
     private var runID = UUID()
     private static let sourceKey = "searchSource"
+    /// With this on, a chosen source is the whole search: the others are never asked (#3307).
+    public static let restrictsKey = "searchRestrictsToSource"
     /// When the current run began and how many sources were already done, for a time estimate.
     public private(set) var runStart: (date: Date, completed: Int)?
     private var generation = UUID()
     private(set) var task: Task<Void, Never>?
+    /// Sources that started and answers that came in since the page last changed. They are applied together, at most
+    /// `batchInterval` apart: each change redraws the whole search page (summary, every source chip, the results), and
+    /// a 200-source search changed it about 13 times a second, so scrolling while it ran stuttered (#3961).
+    @ObservationIgnored private var pendingStarts: [Site] = []
+    @ObservationIgnored private var pendingResults: [SearchSourceResult] = []
+    @ObservationIgnored private var batchTask: Task<Void, Never>?
+    static let batchInterval: Duration = .milliseconds(250)
+    /// While the viewer scrolls the results or the source chips, batches wait (`holdUpdates`), up to this long.
+    static let longestHold: Duration = .seconds(2)
+    @ObservationIgnored private var holders = Set<String>()
+
+    /// Holds batches back while `holder` (a scroll view) is scrolling, so the page under a moving finger doesn't
+    /// change; what came in meanwhile shows as soon as it stops, or after `longestHold`.
+    public func holdUpdates(_ hold: Bool, for holder: String) {
+        if hold { holders.insert(holder); return }
+        holders.remove(holder)
+        if holders.isEmpty, !pendingStarts.isEmpty || !pendingResults.isEmpty { applyPending() }
+    }
 
     private let http: HTTPClient
     private struct Cached {
@@ -54,7 +74,20 @@ import Observation
     private var payloadBudget = SearchPayloadBudget()
     private var subscriptionID: String?
     /// Each source's position in `SourceStrategy` order, or the viewer's own; matches are listed in this order.
-    private var rank: [String: Int] = [:]
+    private var rank: [String: Int] = [:] { didSet { revision &+= 1 } }
+    /// Changes with `results`, `batches` and `rank`, so what is worked out from them is worked out once per change.
+    @ObservationIgnored private var revision = 0
+    /// The answers in source order and each source's videos, for `revision`. The search page reads them several
+    /// times per redraw, once per source chip too, and it redraws each time a source starts or answers: sorting
+    /// every answer each time kept the main thread busy for nearly half of a 200-source search, and scrolling
+    /// the results or the chips while it ran dropped frames (#3961).
+    @ObservationIgnored private var derivedCache: Derived?
+    private struct Derived {
+        let revision: Int
+        let matches: [SearchSourceResult]
+        let videos: [String: [Video]]
+        let videoCount: Int
+    }
     private var excluded: @MainActor (Site) -> Bool = { _ in false }
     /// The viewer's source order; while it is on, it replaces `SourceStrategy`'s.
     public var order: SourceOrder?
@@ -66,19 +99,32 @@ import Observation
     public init(http: HTTPClient = HTTPClient()) { self.http = http }
 
     public var failures: [SearchSourceResult] { results.filter { $0.error != nil } }
-    public var matches: [SearchSourceResult] {
-        results.filter { $0.page?.videos.isEmpty == false }.enumerated().sorted { lhs, rhs in
+    public var matches: [SearchSourceResult] { derived.matches }
+    public var videoCount: Int { derived.videoCount }
+
+    /// A source's results so far: its first page, then each later page.
+    public func videos(for source: String) -> [Video] { derived.videos[source] ?? [] }
+
+    private var derived: Derived {
+        // Read here so a view that asks for any of these is redrawn when they change: the cache itself isn't observed.
+        let results = results, batches = batches, rank = rank
+        if let derivedCache, derivedCache.revision == revision { return derivedCache }
+        let matches = results.filter { $0.page?.videos.isEmpty == false }.enumerated().sorted { lhs, rhs in
             let left = rank[lhs.element.id] ?? .max, right = rank[rhs.element.id] ?? .max
             return left == right ? lhs.offset < rhs.offset : left < right
         }.map(\.element)
-    }
-    public var videoCount: Int { matches.reduce(0) { $0 + Set(videos(for: $1.id).map(\.id)).count } }
-
-    /// A source's results so far: its first page, then each later page.
-    public func videos(for source: String) -> [Video] {
-        var seen = Set<String>()
-        return ((results.first { $0.id == source }?.page?.videos ?? []) + batches.filter { $0.source == source }.flatMap(\.videos))
-            .filter { seen.insert($0.id).inserted }
+        var videos: [String: [Video]] = [:], seen: [String: Set<String>] = [:]
+        func add(_ list: [Video], to source: String) {
+            for video in list where seen[source, default: []].insert(video.id).inserted { videos[source, default: []].append(video) }
+        }
+        // The first answer per source counts, as `record` keeps it.
+        var firsts = Set<String>()
+        for result in results where firsts.insert(result.id).inserted { add(result.page?.videos ?? [], to: result.id) }
+        for batch in batches { add(batch.videos, to: batch.source) }
+        let value = Derived(revision: revision, matches: matches, videos: videos,
+                            videoCount: matches.reduce(0) { $0 + (videos[$1.id]?.count ?? 0) })
+        derivedCache = value
+        return value
     }
 
     /// Shows one source's results (nil: every source). The choice carries over to later searches.
@@ -160,6 +206,9 @@ import Observation
     }
 
     public func stop() {
+        // What already came in counts: an answer isn't asked again for having waited for the next batch.
+        applyPending()
+        holders = []
         generation = UUID()
         task?.cancel(); task = nil
         activeSources = []; waitingSources = []
@@ -196,6 +245,13 @@ import Observation
         excluded = { _ in false }
     }
 
+    /// The sites a search asks: all that eligibility allows, or — with the chosen-source restriction on
+    /// (`restrictsKey`, #3307) — only the one the viewer chose, so the others are never asked at all.
+    private static func restricted(_ sites: [Site], to chosen: String?) -> [Site] {
+        guard UserDefaults.standard.bool(forKey: restrictsKey), let chosen else { return sites }
+        return sites.filter { $0.id == chosen }
+    }
+
     public static func eligible(_ sites: [Site], jarURL: URL?, excluding hidden: (Site) -> Bool) -> [Site] {
         var seen = Set<String>()
         return sites.filter { $0.searchable && $0.canBrowse(jarURL: jarURL) && !hidden($0) && seen.insert($0.id).inserted }
@@ -219,10 +275,14 @@ import Observation
         let now = Date()
         paused = eligible.filter { SourceHealth.shared.paused($0, origin: config.origin, now: now) }
         let held = Set(paused.map(\.id))
-        let sites = eligible.filter { !held.contains($0.id) }
-        asking = Set(sites.map(\.key))
+        var sites = eligible.filter { !held.contains($0.id) }
         let preferred = UserDefaults.standard.string(forKey: Self.sourceKey)
         selectedSource = sites.contains { $0.id == preferred } ? preferred : nil; scrollID = nil
+        // #3307: with the chosen-source restriction on, the chosen source is the whole search and the others are
+        // never asked, so a long list of them answers in the time of one. A chosen source that isn't in this
+        // subscription leaves every source in.
+        sites = Self.restricted(sites, to: selectedSource)
+        asking = Set(sites.map(\.key))
         rank = Dictionary(arrange(eligible, config: config, failing: failing(config)).enumerated().map { ($1.id, $0) }) { first, _ in first }
         total = sites.count
         if let hit = cache[value], Date().timeIntervalSince(hit.created) < 300,
@@ -237,14 +297,19 @@ import Observation
     }
 
     public func resume(config: Subscription, retryFailures: Bool = false) {
-        guard !busy, !keyword.isEmpty, retryFailures || completed < total else { return }
+        guard !keyword.isEmpty, retryFailures || (!busy && completed < total) else { return }
+        // #3522: a search of many sources runs for minutes, and Retry was disabled all that time, so it looked broken.
+        // Retrying while sources are still answering stops this run; the next asks the failed sources and the rest.
+        let interrupted = busy
+        if interrupted { stop() }
         let finished = Set(results.map(\.id)).union(omittedSources)
         let failed = Set(failures.map(\.id))
         // A retry also asks the sources paused for failing: the viewer asked for them.
         let held = Set(paused.map(\.id))
-        let sites = Self.eligible(config.sites, jarURL: config.spiderURL, excluding: excluded).filter {
-            retryFailures ? failed.contains($0.id) || held.contains($0.id) : !finished.contains($0.id) && !held.contains($0.id)
-        }
+        let sites = Self.restricted(Self.eligible(config.sites, jarURL: config.spiderURL, excluding: excluded).filter {
+            retryFailures ? failed.contains($0.id) || held.contains($0.id) || (interrupted && !finished.contains($0.id))
+                : !finished.contains($0.id) && !held.contains($0.id)
+        }, to: selectedSource)
         if retryFailures {
             results.removeAll { failed.contains($0.id) }; completed = results.count + omittedSources.count
             rebuildPayloadBudget()
@@ -282,6 +347,7 @@ import Observation
                 await self.receive(result, token: token)
             }
             guard self.generation == token else { return }
+            self.applyPending()
             self.busy = false; self.task = nil; self.activeSources = []; self.waitingSources = []
             if self.completed == self.total {
                 self.cacheResults(keyword)
@@ -336,14 +402,40 @@ import Observation
 
     private func started(_ site: Site, token: UUID) {
         guard generation == token else { return }
-        guard !activeSources.contains(where: { $0.id == site.id }), !results.contains(where: { $0.id == site.id }) else { return }
-        activeSources.append(SearchSourceActivity(site: site, started: Date()))
-        waitingSources.removeAll { $0.id == site.id }
+        pendingStarts.append(site)
+        applySoon()
     }
 
     private func receive(_ result: SearchSourceResult, token: UUID) {
         guard generation == token else { return }
-        record(result)
+        pendingResults.append(result)
+        applySoon()
+    }
+
+    private func applySoon() {
+        guard batchTask == nil else { return }
+        batchTask = Task { [weak self] in
+            let start = ContinuousClock.now
+            repeat {
+                try? await Task.sleep(for: Self.batchInterval)
+                guard !Task.isCancelled else { return }
+            } while self?.holders.isEmpty == false && ContinuousClock.now - start < Self.longestHold
+            self?.applyPending()
+        }
+    }
+
+    /// The starts, then the answers, that came in since the last batch.
+    private func applyPending() {
+        batchTask?.cancel(); batchTask = nil
+        let starts = pendingStarts, answers = pendingResults
+        pendingStarts = []; pendingResults = []
+        for site in starts where !activeSources.contains(where: { $0.id == site.id }) && !results.contains(where: { $0.id == site.id }) {
+            activeSources.append(SearchSourceActivity(site: site, started: Date()))
+            waitingSources.removeAll { $0.id == site.id }
+        }
+        // An answer can end the search (`onProgress`): the rest of the batch then belongs to the search that ended.
+        let token = generation
+        for answer in answers where generation == token { record(answer) }
     }
 
     /// First answer wins within a run, including callbacks from a resumed source. Retrying failures

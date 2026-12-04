@@ -1,6 +1,9 @@
 import AuthenticationServices
 import SwiftUI
 import TVCore
+#if os(iOS)
+import PhotosUI
+#endif
 
 /// Settings › Account: sign in with Apple or Telegram. Signed in, a member card leads (black and gold for Pro), then the
 /// redeem code field in supported builds, how points are earned as tiles, the person's feedback and merged pull
@@ -14,6 +17,14 @@ struct AccountView: View {
     @State private var confirmsDeletion = false
     @State private var appleRequest = AppleSignInRequest()
     @Environment(\.scenePhase) private var scenePhase
+    #if !os(tvOS)
+    /// The viewer's own picture (#4038): asked for as the reader asks for its background.
+    @State private var choosingPhoto = false
+    @State private var avatar: CGImage?
+    #if os(iOS)
+    @State private var pickedPhoto: PhotosPickerItem?
+    #endif
+    #endif
 
     var body: some View {
         page {
@@ -21,6 +32,10 @@ struct AccountView: View {
                 cardSection(account)
                 messages
                 if accounts.proAvailable, !accounts.isLifetime { redeemSection(account) }
+                #if !os(tvOS)
+                // Not on Apple TV: TestFlight invitations are opened on iPhone, iPad or Mac.
+                if accounts.proAvailable, accounts.isPro { testFlightSection }
+                #endif
                 earnSection(account)
                 // Without the tiles (a server from before points; Apple TV lists rules as rows), a row of its own.
                 #if os(tvOS)
@@ -30,6 +45,7 @@ struct AccountView: View {
                 #endif
                 feedbackSection(account)
                 contributeSection(account)
+                if accounts.proAvailable, account.supporter?.paid == true { supporterSection(account) }
                 if accounts.telegramLogin != nil { telegramSection } else { methodsSection(account) }
                 endSection
             } else {
@@ -63,6 +79,28 @@ struct AccountView: View {
         } message: {
             Text(L10n.text("Your feedback points and Pro time are deleted with it, and can't be brought back."))
         }
+        .task {
+            let id = Profiles.shared.current.id
+            avatar = await Task.detached(priority: .userInitiated) { ProfileAvatar.load(profileID: id) }.value
+        }
+        #if os(iOS)
+        .photosPicker(isPresented: $choosingPhoto, selection: $pickedPhoto, matching: .images)
+        .onChange(of: pickedPhoto) { _, item in
+            guard let item else { return }
+            Task {
+                setAvatar(try? await item.loadTransferable(type: Data.self))
+                pickedPhoto = nil
+            }
+        }
+        #elseif os(macOS)
+        .fileImporter(isPresented: $choosingPhoto, allowedContentTypes: [.image]) { result in
+            guard case .success(let url) = result else { return }
+            let scoped = url.startAccessingSecurityScopedResource()
+            let data = try? Data(contentsOf: url)
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            setAvatar(data)
+        }
+        #endif
         #endif
     }
 
@@ -84,6 +122,15 @@ struct AccountView: View {
         notice = nil
         error = failure.localizedDescription
     }
+
+    #if !os(tvOS)
+    private func setAvatar(_ data: Data?) {
+        guard let data, let jpeg = ProfileAvatar.prepare(data) else { return }
+        let id = Profiles.shared.current.id
+        guard (try? ProfileAvatar.save(jpeg, profileID: id)) != nil else { return }
+        Task { avatar = await Task.detached(priority: .userInitiated) { ProfileAvatar.load(profileID: id) }.value }
+    }
+    #endif
 
     // MARK: Signed out
 
@@ -178,9 +225,9 @@ struct AccountView: View {
                 .padding(.vertical, 8)
                 #endif
                 #if !os(tvOS)
-                Button(L10n.text("Open Telegram")) { openURL(login.url) }.formRowButton()
+                Button { openURL(login.url) } label: { FormActionLabel(symbol: "paperplane.fill", title: L10n.text("Open Telegram")) }.formRowButton()
                 #endif
-                SettingsActionRow(title: L10n.text("Cancel")) { accounts.cancelTelegram() }
+                SettingsActionRow(symbol: "xmark.circle", tint: .gray, title: L10n.text("Cancel")) { accounts.cancelTelegram() }
             }
         }
     }
@@ -199,7 +246,29 @@ struct AccountView: View {
         let tier: MemberCard.Tier = accounts.isPro ? .pro(until: accounts.isLifetime ? nil : accounts.proUntil) : .member
         return MemberCard(name: account.displayName, providers: account.identities.map(\.provider),
                           points: account.points?.total ?? account.feedback.points, tier: tier,
-                          memberSince: account.identities.map(\.created).min().map { Date(timeIntervalSince1970: $0) })
+                          memberSince: account.identities.map(\.created).min().map { Date(timeIntervalSince1970: $0) },
+                          avatarURL: account.telegramAvatar, customAvatar: customAvatar, avatarActions: avatarActions)
+    }
+
+    /// Long-pressing the card's picture sets the viewer's own (#4038); not on Apple TV, which has no photos to pick.
+    private var avatarActions: MemberCard.AvatarActions? {
+        #if os(tvOS)
+        nil
+        #else
+        MemberCard.AvatarActions(choose: { choosingPhoto = true },
+                                 remove: avatar == nil ? nil : {
+                                     ProfileAvatar.remove(profileID: Profiles.shared.current.id)
+                                     avatar = nil
+                                 })
+        #endif
+    }
+
+    private var customAvatar: CGImage? {
+        #if os(tvOS)
+        nil
+        #else
+        avatar
+        #endif
     }
 
     @ViewBuilder private func cardSection(_ account: Account) -> some View {
@@ -225,8 +294,10 @@ struct AccountView: View {
     /// A code adds Pro time; in gold, the page's one way to Pro.
     @ViewBuilder private func redeemSection(_ account: Account) -> some View {
         SettingsGroup(title: L10n.text("Redeem Code"),
-                      footer: account.feedback.rewardDays > 0
-                        ? L10n.text("Each message the developer adopts also gives %lld days of Pro.", account.feedback.rewardDays) : nil) {
+                      footer: [L10n.text("Bought Pro on ifdian? Enter the order number (订单号) here instead of a code."),
+                               account.feedback.rewardDays > 0
+                                ? L10n.text("Each message the developer adopts also gives %lld days of Pro.", account.feedback.rewardDays) : nil]
+                        .compactMap { $0 }.joined(separator: " ")) {
             #if os(tvOS)
             TVSettingsField(title: L10n.text("Redeem Code"), text: $code, emptyValue: L10n.text("Enter a code"))
             if !code.isEmpty {
@@ -256,6 +327,21 @@ struct AccountView: View {
         guard !entered.isEmpty else { return }
         error = nil
         notice = nil
+        // An ifdian order number is only digits, 10 or more; a redeem code has letters and dashes.
+        let order = entered.filter { !$0.isWhitespace }
+        if order.count >= 10, order.allSatisfy({ $0.isASCII && $0.isNumber }) {
+            Task {
+                do {
+                    let gifts = try await accounts.attachOrder(order)
+                    code = ""
+                    let added = L10n.text("Order added: Pro for life.")
+                    notice = gifts.isEmpty ? added : added + " " + L10n.text("The order also has codes to give away: %@", gifts.joined(separator: ", "))
+                } catch {
+                    show(error)
+                }
+            }
+            return
+        }
         Task {
             do {
                 let days = try await accounts.redeem(entered)
@@ -264,6 +350,40 @@ struct AccountView: View {
             } catch {
                 show(error)
             }
+        }
+    }
+
+    #if !os(tvOS)
+    /// Pro members: Yingxia Pro on TestFlight by email invitation, as the Telegram bot's /pro gives it.
+    private var testFlightSection: some View {
+        SettingsGroup {
+            SettingsLinkRow(symbol: "airplane", tint: MemberCard.goldGlow, title: L10n.text("Join Yingxia Pro on TestFlight"),
+                            subtitle: L10n.text("The Pro edition, invited by email")) { ProTestFlightView() }
+        }
+    }
+    #endif
+
+    /// Paid for Pro: listed under Settings › Supporters unless they turn it off.
+    @ViewBuilder private func supporterSection(_ account: Account) -> some View {
+        let shown = Binding(get: { account.supporter?.shown ?? true }, set: { on in setSupporterShown(on) })
+        SettingsGroup(title: L10n.text("Supporters"),
+                      footer: L10n.text("Your name and Telegram picture appear in Settings › Supporters, for everyone who uses Yingxia.")) {
+            #if os(tvOS)
+            TVSettingsToggle(title: L10n.text("Show Me in Supporters"), isOn: shown)
+            #else
+            Toggle(isOn: shown) {
+                Label { Text(L10n.text("Show Me in Supporters")) } icon: { SettingsIcon(symbol: "heart.fill", tint: MemberCard.goldGlow) }
+            }
+            .disabled(accounts.busy)
+            #endif
+        }
+    }
+
+    private func setSupporterShown(_ shown: Bool) {
+        error = nil
+        notice = nil
+        Task {
+            do { try await accounts.setSupporterShown(shown) } catch { show(error) }
         }
     }
 
@@ -531,7 +651,7 @@ struct AccountView: View {
 
     @ViewBuilder private var endSection: some View {
         SettingsGroup {
-            SettingsActionRow(title: L10n.text("Sign Out")) {
+            SettingsActionRow(symbol: "rectangle.portrait.and.arrow.right", title: L10n.text("Sign Out")) {
                 Task { await accounts.signOut() }
             }
             #if os(tvOS)
@@ -541,7 +661,7 @@ struct AccountView: View {
                 if confirmsDeletion { deleteAccount() } else { confirmsDeletion = true }
             }
             #else
-            SettingsActionRow(title: L10n.text("Delete Account"), destructive: true) { confirmsDeletion = true }
+            SettingsActionRow(symbol: "person.crop.circle.badge.xmark", title: L10n.text("Delete Account"), destructive: true) { confirmsDeletion = true }
             #endif
         }
     }
@@ -610,6 +730,86 @@ private struct SignInButton: View {
 #endif
 
 /// The row on Settings that opens the Account page: the name when signed in, otherwise what signing in is for.
+#if os(iOS)
+/// The top of Settings on iPhone and iPad: who is signed in, large, like the account card in the Settings app. Signed out,
+/// it says what an account is for.
+struct AccountHeaderRow: View {
+    @State private var accounts = AccountStore.shared
+    @AppStorage(IconStyle.key) private var iconStyle = IconStyle.kubai
+    /// The viewer's own picture, when they set one (#4038).
+    @State private var customAvatar: CGImage?
+    var body: some View {
+        RouteLink { AccountView() } label: {
+            HStack(spacing: 14) {
+                avatar
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(accounts.account?.displayName ?? L10n.text("Sign In"))
+                            .font(.title3.weight(.semibold)).foregroundStyle(.primary)
+                        if accounts.isPro {
+                            Text(L10n.text("Pro")).font(.caption.weight(.bold)).foregroundStyle(.white)
+                                .padding(.horizontal, 7).padding(.vertical, 2)
+                                .background(LinearGradient(colors: [Color(red: 1, green: 0.72, blue: 0.2), Color(red: 1, green: 0.5, blue: 0.2)],
+                                                           startPoint: .topLeading, endPoint: .bottomTrailing), in: Capsule())
+                        }
+                    }
+                    Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
+                }
+                .lineLimit(1)
+            }
+            .padding(.vertical, 8)
+        }
+        .accessibilityIdentifier("settings.account")
+        .task {
+            await loadCustomAvatar()
+            await accounts.refresh()
+        }
+        // Set or taken away on the Account page (a long press on the card's picture).
+        .onReceive(NotificationCenter.default.publisher(for: ProfileAvatar.changed)) { _ in
+            Task { await loadCustomAvatar() }
+        }
+        .task { await accounts.checkAppTransaction() }
+    }
+
+    private func loadCustomAvatar() async {
+        let id = Profiles.shared.current.id
+        customAvatar = await Task.detached(priority: .userInitiated) { ProfileAvatar.load(profileID: id) }.value
+    }
+
+    /// The viewer's own picture when they set one (#4038); else the signed-in person's Telegram picture or
+    /// initial; signed out, the account artwork.
+    @ViewBuilder private var avatar: some View {
+        if let customAvatar {
+            Image(decorative: customAvatar, scale: 1).resizable().scaledToFill()
+                .frame(width: 58, height: 58).clipShape(Circle())
+                .accessibilityHidden(true)
+        } else if let account = accounts.account, !account.displayName.trimmingCharacters(in: .whitespaces).isEmpty {
+            AccountAvatar(name: account.displayName, url: account.telegramAvatar, size: 58,
+                          initialFont: .system(size: 24, weight: .semibold, design: .rounded), foreground: .white,
+                          background: LinearGradient(colors: [Color(red: 0.45, green: 0.47, blue: 1),
+                                                              Color(red: 0.32, green: 0.3, blue: 0.86)],
+                                                     startPoint: .top, endPoint: .bottom))
+        } else if iconStyle == .symbols {
+            Image(systemName: "person.crop.circle.fill").resizable().scaledToFit()
+                .symbolRenderingMode(.hierarchical).foregroundStyle(Brand.indigo)
+                .frame(width: 58, height: 58)
+                .accessibilityHidden(true)
+        } else {
+            Image("k-user-round-indigo").resizable().interpolation(.high).scaledToFit()
+                .frame(width: 64, height: 64).frame(width: 58, height: 58)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private var subtitle: String {
+        guard let account = accounts.account else {
+            return accounts.proAvailable ? L10n.text("Feedback points and Pro codes") : L10n.text("Feedback points")
+        }
+        return L10n.text("%lld points", account.feedback.points)
+    }
+}
+#endif
+
 struct AccountSettingsRow: View {
     @State private var accounts = AccountStore.shared
     var body: some View {

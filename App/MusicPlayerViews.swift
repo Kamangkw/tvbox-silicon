@@ -67,6 +67,7 @@ enum MusicTime {
 struct MusicNowPlaying: View {
     @Environment(Store.self) private var store
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @AppStorage(MusicLyricsStyle.fontSizeKey) private var lyricsFontSize = MusicLyricsStyle.standardScale
     @State private var showsChannels = false
     @State private var showsLyrics = false
     @State private var showsSkip = false
@@ -250,6 +251,13 @@ struct MusicNowPlaying: View {
     private func extras(_ music: MusicPlaybackSession) -> some View {
         Menu {
             Button { showsLyrics = true } label: { Label(L10n.text("Lyrics"), systemImage: "quote.bubble") }
+            // Lyrics text size (#2888): the same scale both lyrics renderers read.
+            Picker(L10n.text("Lyrics Text Size"), selection: $lyricsFontSize) {
+                ForEach(MusicLyricsStyle.scales, id: \.self) { scale in
+                    Text(MusicLyricsStyle.title(scale)).tag(scale)
+                }
+            }
+            if music.lyricsHaveChinese { MusicLyricsScriptPicker() }
             if music.sourceStream != nil {
                 Button { music.openInVideoPlayer() } label: { Label(L10n.text("Open in Video Player"), systemImage: "play.rectangle") }
             } else {
@@ -259,7 +267,10 @@ struct MusicNowPlaying: View {
             // A book's intro and outro, for all its chapters (#1486); never a song's.
             if music.canSkip { SkipTimesMenuButton(session: music) { showsSkip = true } }
             #endif
-            if let track = music.track { MusicDownloadMenuItems(tracks: [track]) }
+            if let track = music.track {
+                MusicVideoMenuItem(track: track)
+                MusicDownloadMenuItems(tracks: [track])
+            }
             Button(role: .destructive) { music.stop() } label: { Label(L10n.text("Stop"), systemImage: "xmark") }
         } label: { Image(systemName: "ellipsis") }
             .controlButton().accessibilityLabel(L10n.text("More"))
@@ -320,10 +331,14 @@ struct MusicNowPlaying: View {
 /// with its translation under it. Tapping a line plays from there.
 struct MusicLyricsView: View {
     @Environment(Store.self) private var store
+    @State private var showsPicker = false
+    @AppStorage(MusicLyricsStyle.fontSizeKey) private var fontScale = MusicLyricsStyle.standardScale
     #if os(tvOS)
-    private let size: CGFloat = 38, translationSize: CGFloat = 26
+    private var size: CGFloat { CGFloat(38 * fontScale) }
+    private var translationSize: CGFloat { CGFloat(26 * fontScale) }
     #else
-    private let size: CGFloat = 22, translationSize: CGFloat = 15
+    private var size: CGFloat { CGFloat(22 * fontScale) }
+    private var translationSize: CGFloat { CGFloat(15 * fontScale) }
     #endif
 
     var body: some View {
@@ -344,7 +359,17 @@ struct MusicLyricsView: View {
                     Divider()
                     MusicLyricsTiming().padding(.vertical, 10)
                 }
+                #if !os(tvOS)
+                // Other lyrics, when these are wrong or out of time (#3995).
+                Button { showsPicker = true } label: { Label(L10n.text("Choose Lyrics…"), systemImage: "text.magnifyingglass") }
+                    .controlButton()
+                    .padding(.bottom, 10)
+                    .accessibilityIdentifier("music.lyrics.choose")
+                #endif
             }
+            #if !os(tvOS)
+            .sheet(isPresented: $showsPicker) { MusicLyricsPicker().environment(store) }
+            #endif
         }
     }
 
@@ -353,10 +378,42 @@ struct MusicLyricsView: View {
     }
 }
 
+/// Lyrics text size, as a scale of the standard sizes (#2888), following the danmaku font-size
+/// setting's pattern (DanmakuStyle.fontSizeKey). Whether jo32 wants another setting is his call.
+enum MusicLyricsStyle {
+    static let fontSizeKey = "lyricsFontSize"
+    static let standardScale = 1.0
+    static let scales = [0.8, 0.9, 1.0, 1.15, 1.3, 1.5]
+    static func title(_ scale: Double) -> String { "\(Int((scale * 100).rounded()))%" }
+}
+
+/// The script Chinese lyrics show in (#3987). Automatic follows the app's language (#3838); Traditional and Simplified
+/// hold whatever the app is read in. Japanese lyrics keep their kanji either way (`MusicLyrics.written(in:)`).
+struct MusicLyricsScriptPicker: View {
+    @Environment(Store.self) private var store
+
+    var body: some View {
+        Picker(L10n.text("Chinese Script"), selection: Binding(get: { store.music.lyricsScript }, set: { store.music.lyricsScript = $0 })) {
+            ForEach(NovelScript.allCases, id: \.self) { script in
+                Text(Self.title(script)).tag(script)
+            }
+        }
+    }
+
+    static func title(_ script: NovelScript) -> String {
+        switch script {
+        case .original: L10n.text("Automatic")
+        case .traditional: L10n.text("Traditional")
+        case .simplified: L10n.text("Simplified")
+        }
+    }
+}
+
 /// The lines themselves. The line being sung is kept in the middle through the scroll view's
 /// own position binding; scrolling by hand works, and the next line brings the view back.
 struct MusicLyricLines: View {
     @Environment(Store.self) private var store
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let lyrics: MusicLyrics
     let current: Int?
     let size: CGFloat
@@ -371,31 +428,34 @@ struct MusicLyricLines: View {
                     VStack(alignment: .leading, spacing: 4) {
                         #if os(tvOS)
                         // As Music on Apple TV: every line bold and white, the others faded.
-                        Text(line.text.isEmpty ? "♪" : line.text)
-                            .font(.system(size: size, weight: .bold))
-                            .foregroundStyle(.white.opacity(active || !lyrics.synced ? 1 : 0.32))
+                        MusicLyricText(line: line, fontSize: size, active: active, synced: lyrics.synced, color: .white, music: store.music)
                         if let translation = line.translation {
                             Text(translation).font(.system(size: translationSize, weight: .semibold)).foregroundStyle(.white.opacity(active ? 0.7 : 0.25))
                         }
                         #else
-                        Text(line.text.isEmpty ? "♪" : line.text)
-                            .font(.system(size: size, weight: active ? .bold : .semibold))
-                            .foregroundStyle(active ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary.opacity(lyrics.synced ? 0.6 : 1)))
+                        if active, line.words?.isEmpty == false {
+                            // Only the line being sung lights up word by word; every other line looks as LRC lines do.
+                            MusicLyricText(line: line, fontSize: size, active: true, synced: true, color: .primary, music: store.music)
+                        } else {
+                            Text(line.text.isEmpty ? "♪" : line.text)
+                                .font(.system(size: size, weight: active ? .bold : .semibold))
+                                .foregroundStyle(active ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary.opacity(lyrics.synced ? 0.6 : 1)))
+                        }
                         if let translation = line.translation {
                             Text(translation).font(.system(size: translationSize)).foregroundStyle(active ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))
                         }
                         #endif
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .scaleEffect(active ? 1.03 : 1, anchor: .leading)
-                    .animation(.easeOut(duration: 0.25), value: active)
+                    .scaleEffect(active && !reduceMotion ? 1.03 : 1, anchor: .leading)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: active)
                     .contentShape(Rectangle())
                     #if !os(tvOS)
                     .onTapGesture { if lyrics.synced { store.music.seek(toLyric: line) } }
                     #endif
                     .id(index)
                 }
-                Text(L10n.text("Lyrics from %@", lyrics.platform.name)).font(.caption).foregroundStyle(.tertiary).padding(.top, 12)
+                Text(L10n.text("Lyrics from %@", lyrics.sourceName ?? lyrics.platform.name)).font(.caption).foregroundStyle(.tertiary).padding(.top, 12)
             }
             .scrollTargetLayout()
             .padding(.horizontal, Layout.gutter * 1.5).padding(.vertical, 40)
@@ -406,7 +466,7 @@ struct MusicLyricLines: View {
         .task { try? await Task.sleep(for: .milliseconds(60)); scrolled = current }
         .onChange(of: current) { _, index in
             guard let index else { return }
-            withAnimation(.smooth(duration: 0.45)) { scrolled = index }
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.45)) { scrolled = index }
         }
     }
 }
@@ -575,7 +635,7 @@ struct MusicSettingsView: View {
 
 /// A sheet's frame: on the Mac a header with the sheet's symbol, title and Done, since a navigation
 /// bar in a Mac sheet is an empty strip; elsewhere a titled navigation stack.
-private struct MusicSheet<Content: View>: View {
+struct MusicSheet<Content: View>: View {
     let title: String
     let symbol: String
     @ViewBuilder var content: Content
@@ -747,6 +807,27 @@ struct MusicScrubber: View {
         withAnimation(.smooth) { sources = LXSourceLibrary.shared.sources }
     }
 
+    /// A source's `origin` is the address it came from; only then can its script be fetched again (#1436).
+    func canUpdate(_ source: LXSource) -> Bool { source.origin != nil }
+
+    func update(_ source: LXSource) {
+        guard canUpdate(source), !busy else { return }
+        busy = true; message = nil; failed = false
+        Task {
+            do {
+                let result = try await LXSourceLibrary.shared.update(source.id)
+                sources = LXSourceLibrary.shared.sources
+                message = MusicLXSourcesModel.updateMessage(result)
+            } catch { report(error) }
+            busy = false
+        }
+    }
+
+    /// What an update did: a new version, or nothing because the address still serves the same script.
+    static func updateMessage(_ result: (source: LXSource, changed: Bool)) -> String {
+        result.changed ? L10n.text("Updated “%@”.", result.source.info.name) : L10n.text("“%@” is up to date.", result.source.info.name)
+    }
+
     func isFirst(_ source: LXSource) -> Bool { sources.first?.id == source.id }
 
     static func detail(_ source: LXSource) -> String {
@@ -783,6 +864,9 @@ struct MusicLXSourcesSection: View {
                 TVSettingsToggle(title: source.info.name, detail: MusicLXSourcesModel.detail(source), isOn: model.enabled(source))
                 if !model.isFirst(source) {
                     TVSettingsAction(title: L10n.text("Move “%@” to Top", source.info.name)) { model.moveToTop(source) }
+                }
+                if model.canUpdate(source) {
+                    TVSettingsAction(title: L10n.text("Update “%@”", source.info.name)) { model.update(source) }
                 }
                 TVSettingsAction(title: L10n.text("Remove “%@”", source.info.name), destructive: true) { model.remove(source) }
             }
@@ -822,6 +906,9 @@ struct MusicLXSourcesSection: View {
                 .contextMenu {
                     if !model.isFirst(source) {
                         Button { model.moveToTop(source) } label: { Label(L10n.text("Move to Top"), systemImage: "pin") }
+                    }
+                    if model.canUpdate(source) {
+                        Button { model.update(source) } label: { Label(L10n.text("Update"), systemImage: "arrow.clockwise") }
                     }
                     Button(role: .destructive) { model.remove(source) } label: { Label(L10n.text("Remove"), systemImage: "trash") }
                 }
