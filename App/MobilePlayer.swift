@@ -243,19 +243,17 @@ struct MobilePlayerView: View {
             // Fill or a zoomed picture made them larger with it, and cropped them off the screen.
             SubtitleOverlay(cues: session.subtitles, fills: videoFill == .fill, stretches: videoFill == .stretch, keepsFitSize: true, zoom: zoom)
                 .playerBleed(!inline)
-            // The artwork dissolves into the first frame.
-            if let waiting {
-                if inline {
-                    // On a watch page: the cover across the player, blurred, as before it started; the full-screen
-                    // player keeps its own wait.
-                    Group {
-                        if waiting.starting { WatchCoverBackdrop(poster: waiting.artwork.poster, headers: waiting.artwork.headers, loading: session.error == nil) }
-                        else { WaitSpinner(status: waiting.state) }
-                    }
-                    .transition(PlaybackWaitContent.transition)
-                } else {
-                    waiting.view.playerBleed(true).transition(PlaybackWaitContent.transition)
+            // The artwork, and the video coming in through its dots (PlaybackWaitLayer).
+            if inline {
+                // On a watch page: the cover across the player, blurred, as before it started; the full-screen
+                // player keeps its own wait.
+                PlaybackWaitLayer(waiting: waiting) { waiting in
+                    WatchCoverBackdrop(poster: waiting.artwork.poster, headers: waiting.artwork.headers, loading: session.error == nil)
+                } stall: { waiting in
+                    WaitSpinner(status: waiting.state)
                 }
+            } else {
+                PlaybackWaitLayer(waiting: waiting) { $0.view } stall: { $0.view }.playerBleed(true)
             }
             if pip.active { pipPlaceholder }
             if playingOn != nil { Color.black.playerBleed(!inline) }
@@ -315,7 +313,9 @@ struct MobilePlayerView: View {
             controls.opacity(chromeVisible && !locked ? 1 : 0).allowsHitTesting(!locked)
             if !inline { lockButton }
             if !inline && showsSaveFrameButton { saveFrameButton }
-        })
+        }
+        // Liquid Glass or Classic (`PlayerControlsStyle`), for every button and label in the player.
+        .playerControlsStyle())
         // In with a fade; out at once, so the first frame replaces the wait with no pause or crossfade.
         .animation(waiting == nil ? nil : .easeInOut(duration: 0.7), value: waiting == nil)
         .animation(waiting?.starting == true ? .easeInOut(duration: 0.4) : nil, value: waiting?.starting)
@@ -760,7 +760,7 @@ struct MobilePlayerView: View {
             .font(inline ? .subheadline.weight(.semibold) : .headline)
             .foregroundStyle(.white)
             .padding(.horizontal, 8).padding(.top, inline ? 12 : 16).padding(.bottom, inline ? 8 : 12)
-            .glassSurface(.regular, in: Capsule())
+            .playerSurface(.regular, in: Capsule(), backed: true)
             .environment(\.colorScheme, .dark)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(L10n.text(level.volume ? "Volume" : "Brightness"))
@@ -803,7 +803,7 @@ struct MobilePlayerView: View {
             }
             .foregroundStyle(.white)
             .padding(.horizontal, 16).padding(.vertical, 10)
-            .glassSurface(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .playerSurface(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous), backed: true)
             .environment(\.colorScheme, .dark)
             .padding(.horizontal, 24)
             .padding(.top, inline ? (chromeVisible ? 58 : 10) : chromeVisible ? 112 : 24)
@@ -827,7 +827,7 @@ struct MobilePlayerView: View {
                 .symbolEffect(.bounce, value: skipped.total)
                 .foregroundStyle(.white)
                 .frame(width: 44, height: 44)
-                .glassSurface(.regular, in: Circle())
+                .playerSurface(.regular, in: Circle(), backed: true)
             .environment(\.colorScheme, .dark)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: skipped.forward ? .trailing : .leading)
             .padding(.horizontal, 48)
@@ -1706,21 +1706,34 @@ struct WatchCoverBackdrop: View {
                     .accessibilityHidden(true)
                     .transition(.opacity)
             }
-            if loading { WaitSpinner(status: status) }
+            if loading {
+                if LoadingStyle.isClassic {
+                    WaitSpinner(status: status)
+                } else {
+                    // The chosen pattern's dots across the player while it waits, as in full screen.
+                    BreathingField(pattern: .current)
+                    WaitSpinner(status: status, mark: false)
+                }
+            }
         }
         .animation(.easeOut(duration: 0.3), value: clear)
         .clipped()
     }
 }
 
-/// A spinner first; once the wait has run `PlaybackWait.detailsAfter`, its line and small print along the bottom,
-/// so the spinner stays where it was.
+/// The breathing dots first (`BreathingDots`, in place of a spinner); once the wait has run `PlaybackWait.detailsAfter`,
+/// its line and small print along the bottom, so the dots stay where they were.
 struct WaitSpinner: View {
     var status: (@MainActor (TimeInterval) -> PlaybackWait)?
+    /// Off where the player's own dots already fill the picture.
+    var mark = true
     @State private var started = Date()
     var body: some View {
         ZStack {
-            ProgressView().appControlSize(.large).tint(.white)
+            if mark {
+                if LoadingStyle.isClassic { ProgressView().appControlSize(.large).tint(.white) }
+                else { BreathingDots(size: 40, color: .white) }
+            }
             if let status {
                 TimelineView(.periodic(from: .now, by: 0.5)) { timeline in
                     let elapsed = max(0, timeline.date.timeIntervalSince(started))
@@ -1887,7 +1900,7 @@ struct SeekBar<Accessory: View>: View {
             }
             .font(.footnote.monospacedDigit().weight(.medium))
             .padding(.horizontal, 10).padding(.vertical, 5)
-            .glassSurface(.regular, in: Capsule())
+            .playerSurface(.regular, in: Capsule())
             .frame(height: Self.timeRow)
             .accessibilityHidden(true)
             ZStack(alignment: .leading) {
@@ -2063,7 +2076,7 @@ struct SlideScrubBar: View {
                 }
                 .font((compact ? Font.caption : .footnote).monospacedDigit().weight(.semibold))
                 .padding(.horizontal, compact ? 8 : 10).padding(.vertical, compact ? 3 : 5)
-                .glassSurface(.regular, in: Capsule())
+                .playerSurface(.regular, in: Capsule(), backed: true)
             }
             .fixedSize()
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { bubble = $0 }
@@ -2160,12 +2173,14 @@ struct PlayerCircleStyle: ButtonStyle {
     var size: CGFloat
     @Environment(\.isEnabled) private var enabled
     @Environment(\.chromeGrouped) private var grouped
+    @Environment(\.classicPlayerControls) private var classic
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.system(size: size * 0.4, weight: .semibold)).foregroundStyle(.white)
+            // Classic (`PlayerControlsStyle`): with no circle around it, the symbol itself is the button, a size up.
+            .font(.system(size: size * (classic && !grouped && size > 40 ? 0.52 : 0.4), weight: .semibold)).foregroundStyle(.white)
             .frame(width: size, height: size)
             // In a button group (`chromeGroup`) the group's capsule is the glass.
-            .glassSurface(grouped ? .identity : .regular.interactive(), in: Circle())
+            .playerSurface(grouped ? .identity : .regular.interactive(), in: Circle())
             .contentShape(Circle())
             .opacity(enabled ? (configuration.isPressed ? 0.72 : 1) : 0.38)
             // Gives under the finger, so a tap shows before the player answers.
@@ -2763,7 +2778,12 @@ private let powerSourcesChanged = Notification.Name("PlayerBattery.powerSourcesC
         Task { @MainActor [weak self] in self?.state.willStart() }
     }
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
-        Task { @MainActor [weak self] in self?.state.didStart() }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            state.didStart()
+            // In the log, so a report about switching to and from the window shows when it happened (#3081, #4519).
+            Diagnostics.shared.record(.info, "player", "Picture in Picture started floating=\(state.floating)")
+        }
     }
     nonisolated func pictureInPictureControllerWillStopPictureInPicture(_ controller: AVPictureInPictureController) {
         Task { @MainActor [weak self] in self?.state.willStop() }
@@ -2772,6 +2792,7 @@ private let powerSourcesChanged = Notification.Name("PlayerBattery.powerSourcesC
         Task { @MainActor [weak self] in
             guard let self else { return }
             state.didStop()
+            Diagnostics.shared.record(.info, "player", "Picture in Picture stopped")
             FloatingPlayback.shared.stopped(self)
         }
     }
@@ -3303,7 +3324,7 @@ private struct LockButtonStyle: ViewModifier {
         if locked {
             content.buttonStyle(.plain)
                 .padding(.horizontal, 14).frame(height: 44)
-                .glassSurface(.regular.interactive(), in: Capsule())
+                .playerSurface(.regular.interactive(), in: Capsule(), backed: true)
                 .contentShape(Capsule())
         } else {
             // The circle a thumb swipes at from across the player (#3823): the reach widens what
