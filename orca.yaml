@@ -14,7 +14,11 @@ scripts:
       echo "orca setup: no 'upstream' remote; skipping the pull check."
       exit 0
     fi
-    if ! git fetch --quiet --depth=1 upstream main 2>/dev/null; then
+    # Fetch without --depth=1: a shallow fetch leaves .git/shallow holding only upstream's
+    # tip, so every later merge or cherry-pick has to deepen the repository again. A blobless
+    # fetch keeps the full history and still transfers little. An old git that does not know
+    # --filter fails here and falls through to the line below, which skips the check.
+    if ! git fetch --quiet --filter=blob:none upstream main 2>/dev/null; then
       echo "orca setup: could not reach upstream; skipping the pull check."
       exit 0
     fi
