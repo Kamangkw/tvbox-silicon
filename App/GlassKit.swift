@@ -33,11 +33,25 @@ private struct IdleEndingSearch: ViewModifier {
     @Binding var text: String
     let prompt: String
     @State private var presented = false
+    /// The end that waits for a tap to finish once the keyboard starts to hide.
+    @State private var pendingEnd: Task<Void, Never>?
     func body(content: Content) -> some View {
         content
             .searchable(text: $text, isPresented: $presented, placement: .navigationBarDrawer(displayMode: .always), prompt: Text(prompt))
             .onScrollByHand { endIfIdle() }
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in endIfIdle() }
+            // On iPad the keyboard starts to hide as soon as a finger lands on the page, before the tap has ended. Ending
+            // search mode there took Recent Searches away from under the finger, so tapping a past search did nothing
+            // (#6812). The end waits until a tap has had time to land: a past search tapped fills the field, and the
+            // search stays.
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+                pendingEnd?.cancel()
+                pendingEnd = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(600))
+                    if !Task.isCancelled { endIfIdle() }
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in pendingEnd?.cancel() }
+            .onDisappear { pendingEnd?.cancel() }
     }
     private func endIfIdle() {
         if presented && text.isEmpty { presented = false }
@@ -1248,7 +1262,7 @@ struct RecentSearches: View {
         if let remove {
             Chip(title: item) { pick(item) }
                 .contextMenu {
-                    Button(role: .destructive) { remove(item) } label: { Label(L10n.text("Delete"), systemImage: "trash") }
+                    Button(role: .destructive) { remove(item) } label: { Label(L10n.text("Delete"), menuIcon: "trash") }
                 }
         } else {
             Chip(title: item) { pick(item) }
@@ -1500,6 +1514,9 @@ private actor PosterLoader {
                 guard let own = await MusicOwnArtwork.data(for: resource.url, side: Int(pixels)) else { throw URLError(.fileDoesNotExist) }
                 data = own
             }
+            // A JavaScript source's own proxy address (`getProxy()`): its script fetches the picture, and decrypts an
+            // encrypted site's, only now that it is shown; cached on disk like any other cover after (SpiderProxy).
+            else if let answered = try await SpiderProxy.data(for: resource.url) { data = answered }
             else {
                 // An Emby, Jellyfin or Plex poster gets its server's token here, as a header: never in the address.
                 let token = await MediaServerArtwork.headers(for: resource.url)

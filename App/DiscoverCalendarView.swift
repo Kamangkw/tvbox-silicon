@@ -271,7 +271,8 @@ enum DiscoverAiring {
         let ratings = work == nil ? own.bangumi.flatMap(RatingValue.bangumi).map { [$0] } ?? [] : []
         let detail = work == nil && ratings.isEmpty ? caption(item) : facts(item).joined(separator: " · ")
         return DiscoverTVNativeShelf.Entry(key: item.id, title: item.title, detail: detail, image: item.cover,
-                                           highlight: next, ratingItem: work, ratings: ratings, bangumi: own.bangumi)
+                                           highlight: next, ratingItem: work, ratings: ratings, bangumi: own.bangumi,
+                                           faces: work.map { .work($0.key) })
     }
     #endif
 
@@ -389,6 +390,7 @@ struct DiscoverAiringLink<Label: View>: View {
 /// card, and Search Sources looks for it by name.
 struct DiscoverAiringTitleView: View {
     @Environment(Store.self) private var store
+    @Environment(\.dismiss) private var dismiss
     let item: TMDBCalendar.Item
     @State private var match: TMDBCatalog.Item?
     @State private var looked = false
@@ -396,7 +398,8 @@ struct DiscoverAiringTitleView: View {
         Group {
             if let match { DiscoverDetailView(item: match) }
             else if looked { card }
-            else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+            // Nothing focusable while the match is looked up: Back would leave the app (#6511).
+            else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity).loadingFocus(takeFocus: true) { dismiss() } }
         }
         .task(id: item.id) {
             guard !looked else { return }

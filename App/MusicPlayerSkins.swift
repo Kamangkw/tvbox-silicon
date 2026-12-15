@@ -184,7 +184,7 @@ struct MusicPlayerStyleChoices: View {
             if !locked {
                 Text(style.name).tag(style)
             } else if style.proOnly {
-                Label(style.name, systemImage: "lock.fill").tag(style)
+                Label(style.name, menuIcon: "lock.fill").tag(style)
             } else {
                 #if os(iOS)
                 // iOS 26 menus draw a row's picture before its name and start a row without one further left: an
@@ -962,7 +962,10 @@ struct MusicGlassPhone<Menu: View>: View {
         // The system's volume, read and set through a hidden volume view, as the standard player's slider does.
         .background { MusicVolumeSlider.HiddenVolumeView(system: system).frame(width: 1, height: 1).opacity(0.01) }
         .onReceive(AVAudioSession.sharedInstance().publisher(for: \.outputVolume)) { level = Double($0) }
-        .presentationBackground(.black)
+        // Black under the scene too, so the sheet's corners stay black on iOS 17, where the ground below
+        // is not set (#6432, #6375).
+        .background { Color.black.ignoresSafeArea() }
+        .nowPlayingSheetGround { Color.black }
         .sheet(isPresented: $showsQueue) {
             // Inset as the standard player's Up Next.
             MusicUpNext()

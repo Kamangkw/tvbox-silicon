@@ -415,14 +415,14 @@ private struct DownloadedShowsSection: View {
         .accessibilityIdentifier((show.items.count == 1 ? "downloads.single." : "downloads.show.") + show.videoID)
         .contextMenu {
             if let first = show.items.first {
-                Button(L10n.text("Cache More"), systemImage: "arrow.down.circle") { action = .more(first) }
+                Button(L10n.text("Cache More"), menuIcon: "arrow.down.circle") { action = .more(first) }
             }
             #if !os(tvOS)
-            Button(L10n.text("Export"), systemImage: "square.and.arrow.up") {
+            Button(L10n.text("Export"), menuIcon: "square.and.arrow.up") {
                 export = CachedExportRequest(items: CachedExport.videos(show.items, in: library))
             }
             #endif
-            Button(L10n.text("Delete Cached Items"), systemImage: "trash", role: .destructive) { action = .remove(show) }
+            Button(L10n.text("Delete Cached Items"), menuIcon: "trash", role: .destructive) { action = .remove(show) }
         }
     }
 
@@ -741,15 +741,15 @@ private struct QueueRow: View {
 
     @ViewBuilder private var menu: some View {
         if item.playsWhileCaching {
-            Button(L10n.text("Play Now"), systemImage: "play.fill", action: play)
+            Button(L10n.text("Play Now"), menuIcon: "play.fill", action: play)
         } else if item.streams == false {
             // A file its server sends whole, or one in two halves: nothing of it plays until all of it is here.
             Button(L10n.text("Plays After Caching Finishes"), systemImage: "play.slash") {}.disabled(true)
         }
         if item.status == .queued, (position ?? 1) > 1 {
-            Button(L10n.text("Cache Next"), systemImage: "arrow.up.to.line") { library.prioritize(item.id) }
+            Button(L10n.text("Cache Next"), menuIcon: "arrow.up.to.line") { library.prioritize(item.id) }
         }
-        Button(L10n.text("Cancel Caching"), systemImage: "xmark", role: .destructive) { library.remove([item.id]) }
+        Button(L10n.text("Cancel Caching"), menuIcon: "xmark", role: .destructive) { library.remove([item.id]) }
     }
 
     #if os(macOS)
@@ -1290,11 +1290,11 @@ struct DownloadShowPage: View {
         .accessibilityIdentifier("downloads.play." + item.source.episodeID)
         .contextMenu {
             #if !os(tvOS)
-            Button(L10n.text("Export"), systemImage: "square.and.arrow.up") {
+            Button(L10n.text("Export"), menuIcon: "square.and.arrow.up") {
                 exportRequest = CachedExportRequest(items: CachedExport.videos([item], in: library))
             }
             #endif
-            Button(L10n.text("Delete from Cache"), systemImage: "trash", role: .destructive) { library.remove([item.id]) }
+            Button(L10n.text("Delete from Cache"), menuIcon: "trash", role: .destructive) { library.remove([item.id]) }
         }
     }
 }
@@ -1760,7 +1760,10 @@ struct DownloadPicker: View {
             HStack(spacing: 10) {
                 Image(systemName: locked ? "checkmark.circle.fill" : selected ? "checkmark.circle.fill" : "circle")
                     .foregroundStyle(locked ? AnyShapeStyle(.tertiary) : selected ? AnyShapeStyle(Brand.accent) : AnyShapeStyle(.secondary))
-                Text(episode.name).lineLimit(1)
+                // #6816: a netdisk name starts with its size and ends with the episode (… Item 1). Tail truncation
+                // kept the size but cut the episode off, so every row read the same "… Item n...". Truncate in the
+                // middle, as the Mac row does: the tail that tells episodes apart stays visible, and so does the size.
+                Text(episode.name).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 6)
                 if let existing, locked {
                     Text(existing.status == .completed ? L10n.text("Cached") : L10n.text("In Queue")).font(.caption).foregroundStyle(.secondary)
