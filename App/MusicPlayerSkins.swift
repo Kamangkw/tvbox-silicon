@@ -643,14 +643,15 @@ struct MusicGlassNowPlaying<Menu: View>: View {
                 Spacer()
                 menu.glassInk(ink).offset(y: -6)
             }
-            Text(music.track?.title ?? "")
-                .font(.system(size: 34, weight: .bold))
-                .lineLimit(roomy ? 2 : 1).minimumScaleFactor(0.7)
-                .glassInk(ink)
-                .padding(.top, 6)
-            Text(music.track?.artistLine ?? "")
+            MusicNowPlayingLink(.album, track: music.track) {
+                Text(music.track?.title ?? "")
+                    .font(.system(size: 34, weight: .bold))
+                    .lineLimit(roomy ? 2 : 1).minimumScaleFactor(0.7)
+                    .glassInk(ink)
+            }
+            .padding(.top, 6)
+            MusicNowPlayingLink(.artist, track: music.track) { Text(music.track?.artistLine ?? "").lineLimit(1) }
                 .font(.system(size: 19))
-                .lineLimit(1)
                 .glassInk(ink, secondary: true)
                 .padding(.top, 6)
             VStack(alignment: .leading, spacing: 10) {
@@ -839,6 +840,8 @@ private struct MusicGlassElapsedTime: View {
 /// while the song plays and hold still while it's paused. Each dot shows the cover under it, blurred, livelier and lifted
 /// so a dark cover still shows; white before a cover arrives.
 private struct GlassDotField: View {
+    /// The timeline stops while the app is off screen (`ScenePhase.hidesApp`).
+    @Environment(\.scenePhase) private var scenePhase
     let playing: Bool
     let cover: CGImage?
     /// The dots' spacing and the noise's scale, in points: larger on a TV, seen from across the room.
@@ -855,7 +858,7 @@ private struct GlassDotField: View {
             // Where the shaders cannot run (#5551) the cover shows through a plain dim mask instead of the dots.
             paint(proxy.size).mask {
                 if DotShaders.supported {
-                    TimelineView(.animation(minimumInterval: 1 / 30, paused: !playing || reduceMotion)) { context in
+                    TimelineView(.animation(minimumInterval: 1 / 30, paused: !playing || reduceMotion || scenePhase.hidesApp)) { context in
                         let time = reduceMotion ? 0 : Float(context.date.timeIntervalSince(clock) * HeroCoverLook.breathing)
                         Rectangle()
                             .colorEffect(grid.dots(grid.values(time: time), pixel: Float(1 / max(displayScale, 1)), foot: false, dotSize: 0.3, glow: 0.3))
@@ -1085,13 +1088,14 @@ struct MusicGlassPhone<Menu: View>: View {
                 Spacer()
                 menu.glassInk(ink).frame(width: 34, height: 34).contentShape(.rect).offset(y: -8)
             }
-            Text(music.track?.title ?? "")
-                .font(.system(size: 26, weight: .bold))
-                .lineLimit(roomy ? 2 : 1).minimumScaleFactor(0.7)
-                .glassInk(ink)
-            Text(music.track?.artistLine ?? "")
+            MusicNowPlayingLink(.album, track: music.track) {
+                Text(music.track?.title ?? "")
+                    .font(.system(size: 26, weight: .bold))
+                    .lineLimit(roomy ? 2 : 1).minimumScaleFactor(0.7)
+                    .glassInk(ink)
+            }
+            MusicNowPlayingLink(.artist, track: music.track) { Text(music.track?.artistLine ?? "").lineLimit(1) }
                 .font(.system(size: 16))
-                .lineLimit(1)
                 .glassInk(ink, secondary: true)
                 .padding(.top, 4)
             VStack(alignment: .leading, spacing: 7) {

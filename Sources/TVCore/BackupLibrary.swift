@@ -18,15 +18,22 @@ import Foundation
     public let watchNow: WatchNowLayout
     /// The viewer's own source groups (#3670).
     public let folders: SourceFolders
+    /// The viewer's names and notes for sources (#7202).
+    public let aliases: SourceAliases
+    /// Category chips pinned to the front of their row, and each row's own order and hidden chips.
+    public let pinnedTabs: PinnedTabs
+    public let tabLayout: TabLayout
 
     public init(defaults: UserDefaults, favorites: Favorites, playlists: MusicPlaylists, followedShows: FollowedShows,
                 followedTitles: FollowedTitles, history: PlaybackHistory, pinned: PinnedSources, hidden: HiddenSources,
                 search: SearchSources, hiddenLive: HiddenLiveSources, order: SourceOrder, watchNow: WatchNowLayout,
-                folders: SourceFolders) {
+                folders: SourceFolders, aliases: SourceAliases, pinnedTabs: PinnedTabs, tabLayout: TabLayout) {
         self.defaults = defaults; self.favorites = favorites; self.playlists = playlists; self.followedShows = followedShows
         self.followedTitles = followedTitles; self.history = history; self.pinned = pinned; self.hidden = hidden
         self.search = search
         self.hiddenLive = hiddenLive; self.order = order; self.watchNow = watchNow; self.folders = folders
+        self.aliases = aliases
+        self.pinnedTabs = pinnedTabs; self.tabLayout = tabLayout
     }
 
     /// A library that isn't open: read from, and written to, its saved state. `legacy` holds the switches that were
@@ -38,7 +45,8 @@ import Foundation
                   search: SearchSources(defaults: playback),
                   hiddenLive: HiddenLiveSources(defaults: playback), order: SourceOrder(defaults: playback),
                   watchNow: WatchNowLayout(defaults: playback, legacy: legacy),
-                  folders: SourceFolders(defaults: playback))
+                  folders: SourceFolders(defaults: playback), aliases: SourceAliases(defaults: playback),
+                  pinnedTabs: PinnedTabs(defaults: playback), tabLayout: TabLayout(defaults: playback))
     }
 
     /// The subscription list saved in `defaults`.
@@ -57,6 +65,8 @@ import Foundation
         backup.favorites = favorites.items.filter { !$0.isOwnSong }
         let own = favorites.items.compactMap { item -> MusicTrack? in if case .music(let track) = item, track.isOwn { track } else { nil } }
         if !own.isEmpty { backup.ownSongs = own; backup.favoritesOrder = favorites.items.map(\.key) }
+        backup.favoriteFolders = favorites.folders
+        backup.favoritePins = favorites.pins
         backup.musicCollections = favorites.musicCollections
         backup.musicArtists = favorites.musicArtists
         backup.playlists = playlists.playlists
@@ -73,6 +83,10 @@ import Foundation
         backup.watchNowRows = watchNow.savedKeys
         backup.watchNowHidden = watchNow.hiddenSections
         backup.sourceGroups = folders.folders
+        backup.sourceAliases = aliases.aliases
+        backup.pinnedTabs = pinnedTabs.savedKeys
+        backup.tabOrder = tabLayout.savedOrderKeys
+        backup.hiddenTabs = tabLayout.savedHiddenKeys
         backup.settings = BackupSettings.read(defaults, keys: BackupSettings.profileKeys)
         backup.settingsKeys = BackupSettings.profileKeys.keys.sorted()
         return backup
@@ -89,6 +103,7 @@ import Foundation
         favorites.restore(BackupMerge.apply(mode, local: favorites.items, backup: saved, key: \.key),
                           collections: BackupMerge.apply(mode, local: favorites.musicCollections, backup: backup.musicCollections, key: \.id),
                           artists: backup.musicArtists.map { BackupMerge.apply(mode, local: favorites.musicArtists, backup: $0, key: \.id) })
+        favorites.restoreShelves(folders: backup.favoriteFolders, pins: backup.favoritePins, replace: mode == .replace)
         playlists.restore(BackupMerge.apply(mode, local: playlists.playlists, backup: backup.playlists, key: \.id))
         followedShows.restore(BackupMerge.apply(mode, local: followedShows.shows, backup: backup.followedShows, key: \.key))
         followedTitles.restore(BackupMerge.apply(mode, local: followedTitles.titles, backup: backup.followedTitles, key: \.key))
@@ -119,6 +134,26 @@ import Foundation
             let groups = mode == .replace ? backupGroups : SourceFolders.merged(folders.folders, backupGroups)
             if groups != folders.folders { folders.adopt(groups); folders.onChange?() }
         }
+        // Names and notes for sources (#7202) add up, a source named on both keeping this device's; Replace takes the
+        // backup's. An older backup has none and leaves this device's alone, even on Replace.
+        if let backupAliases = backup.sourceAliases {
+            let names = mode == .replace ? backupAliases : SourceAliases.merged(aliases.aliases, backupAliases)
+            if names != aliases.aliases { aliases.adopt(names); aliases.onChange?() }
+        }
+        // Pinned chips, row order and hidden chips add up like the pinned sources; a row arranged on both
+        // devices keeps this device's order for the chips both know, with the backup's other rows after.
+        // An older backup has none of the three and leaves this device's alone, even on Replace.
+        if let backupPinned = backup.pinnedTabs {
+            pinnedTabs.adopt(mode == .replace ? backupPinned : BackupMerge.keys(pinnedTabs.savedKeys, backupPinned))
+            pinnedTabs.onChange?()
+        }
+        if let backupOrder = backup.tabOrder {
+            tabLayout.adoptOrder(mode == .replace ? backupOrder : BackupMerge.keys(tabLayout.savedOrderKeys, backupOrder))
+        }
+        if let backupHidden = backup.hiddenTabs {
+            tabLayout.adoptHidden(mode == .replace ? backupHidden : BackupMerge.keys(tabLayout.savedHiddenKeys, backupHidden))
+        }
+        if backup.tabOrder != nil || backup.hiddenTabs != nil { tabLayout.onChange?() }
         BackupSettings.write(backup.settings, to: defaults, keys: BackupSettings.profileKeys, mode: mode,
                              covered: backup.settingsKeys.map(Set.init) ?? BackupSettings.legacyProfileKeys)
         // A subscription in both keeps this device's name and switch: neither says which changed last.
