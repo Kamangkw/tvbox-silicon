@@ -278,24 +278,7 @@ struct SourcesLibraryView: View {
         .cloudSignIn($signingIn, done: reload)
         .driveTVSignIn($tvSignIn) { tvRevision += 1 }
         .filesModal(item: $editingServer) { AListServerForm(server: $0, saved: reload) }
-        .confirmationDialog(L10n.text("Remove %@ from Cloud Files?", removingServer?.name ?? ""),
-                            isPresented: Binding(get: { removingServer != nil }, set: { if !$0 { removingServer = nil } }),
-                            titleVisibility: .visible, presenting: removingServer) { server in
-            Button(L10n.text("Remove Server"), role: .destructive) { try? AListServers.remove(server.id); reload() }
-            Button(L10n.text("Cancel"), role: .cancel) {}
-        }
         #if !os(tvOS)
-        .confirmationDialog(L10n.text("Remove %@ from Cloud Files?", removingFolder?.name ?? ""),
-                            isPresented: Binding(get: { removingFolder != nil }, set: { if !$0 { removingFolder = nil } }),
-                            titleVisibility: .visible, presenting: removingFolder) { folder in
-            Button(L10n.text("Remove Folder"), role: .destructive) {
-                do { try LocalFolders.remove(folder.id); localError = nil } catch { localError = error.localizedDescription }
-                reload()
-            }
-            Button(L10n.text("Cancel"), role: .cancel) {}
-        } message: { _ in
-            Text(L10n.text("Its files stay where they are."))
-        }
         // The system's picker, in place: the folder or file is read where it is, never copied.
         .fileImporter(isPresented: $picks, allowedContentTypes: picksFolder ? [.folder] : [.audiovisualContent, .data]) { result in
             switch result {
@@ -392,7 +375,10 @@ struct SourcesLibraryView: View {
     private var hasFeeds: Bool { !FeedStore.shared.feeds.isEmpty }
 
     private var filterChips: some View {
-        ChipRow {
+        // Keep the selected chip in view: arriving here with a filter already chosen (Music settings › Music
+        // Sources lands on the music filter, seventh in the row) otherwise shows a filtered list with no
+        // visible selected chip on a phone (#6976).
+        ChipRow(scrollTo: filter.rawValue) {
             HStack(spacing: LibraryMetrics.chipSpacing) {
                 ForEach(filters) { kind in
                     Group {
@@ -406,6 +392,7 @@ struct SourcesLibraryView: View {
                         }
                         #endif
                     }
+                    .id(kind.rawValue)
                     .accessibilityIdentifier("sources.filter." + kind.rawValue)
                 }
             }
@@ -493,17 +480,12 @@ struct SourcesLibraryView: View {
                 // The switch on the card itself (#5483): one tap, and whether a subscription is on shows at a glance.
                 // Over the card rather than in it, where the card's own button would take the tap.
                 .overlay(alignment: .trailing) {
-                    Toggle(entry.title, isOn: Binding(get: { entry.enabled }, set: { on in Task { await store.setSubscription(entry, enabled: on) } }))
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .tint(.green)
-                        .disabled(store.importing)
+                    SubscriptionSwitch(entry: entry, disabled: store.importing).equatable()
                         .padding(.trailing, LibraryMetrics.padding)
-                        .accessibilityIdentifier("sources.subscription.switch." + entry.title)
                 }
                 #if os(iOS)
                 // A swipe to the left turns it on or off too (#4549).
-                .background { SwipeToToggle { Task { await store.setSubscription(entry, enabled: !entry.enabled) } } }
+                .background { SubscriptionSwipe(entry: entry).equatable() }
                 #endif
         }
         #endif
@@ -570,7 +552,10 @@ struct SourcesLibraryView: View {
             }
         }
         .tileButton()
-        .contextMenu { subscriptionMenu(entry) }
+        // Built when the menu opens, not with the card: the page draws every card again whenever the store changes,
+        // and each card's menu, made up front, cost a few hundred cards' worth of menu items and icons at a time on a
+        // long list (#7701, #7633).
+        .contextMenu { DeferredMenuItems { subscriptionMenu(entry) } }
         #if !os(tvOS)
         .draggable(SubscriptionDragPayload(address: entry.address))
         .dropDestination(for: SubscriptionDragPayload.self) { items, _ in
@@ -665,8 +650,9 @@ struct SourcesLibraryView: View {
                 ForEach(shownDrives) { provider in
                     let signedIn = provider.isSignedIn(accounts)
                     Group {
-                        // A signed-in drive opens its files; Aliyun Drive and Xunlei only lend their sign-ins to plugins.
-                        if signedIn, let drive = provider.filesDrive {
+                        // A signed-in drive opens its files.
+                        if signedIn {
+                            let drive = provider.filesDrive
                             RouteLink { CloudFolderView(drive: drive, folder: drive.root, name: drive.name) } label: {
                                 DriveTile(provider: provider, signedIn: true)
                             }
@@ -715,6 +701,15 @@ struct SourcesLibraryView: View {
                         Button(L10n.text("Remove Server"), menuIcon: "trash", role: .destructive) { removingServer = server }
                     }
                     .accessibilityIdentifier("sources.server." + server.name)
+                    // On the tile, as Sign Out is: hung on the whole page, the iPad's popover pointed at the
+                    // page's edge and the buttons were cut off (#7236).
+                    .confirmationDialog(L10n.text("Remove %@ from Cloud Files?", server.name),
+                                        isPresented: Binding(get: { removingServer == server },
+                                                             set: { if !$0 { removingServer = nil } }),
+                                        titleVisibility: .visible) {
+                        Button(L10n.text("Remove Server"), role: .destructive) { try? AListServers.remove(server.id); reload() }
+                        Button(L10n.text("Cancel"), role: .cancel) {}
+                    }
                 }
                 Button { editingServer = AListServer(name: "", address: "") } label: {
                     ConnectTile(title: L10n.text("Add Server"), status: "", connected: false, tint: .secondary) {
@@ -803,6 +798,18 @@ struct SourcesLibraryView: View {
                         }
                     }
                     .accessibilityIdentifier("sources.local." + folder.name)
+                    .confirmationDialog(L10n.text("Remove %@ from Cloud Files?", folder.name),
+                                        isPresented: Binding(get: { removingFolder == folder },
+                                                             set: { if !$0 { removingFolder = nil } }),
+                                        titleVisibility: .visible) {
+                        Button(L10n.text("Remove Folder"), role: .destructive) {
+                            do { try LocalFolders.remove(folder.id); localError = nil } catch { localError = error.localizedDescription }
+                            reload()
+                        }
+                        Button(L10n.text("Cancel"), role: .cancel) {}
+                    } message: {
+                        Text(L10n.text("Its files stay where they are."))
+                    }
                 }
                 Button { picksFolder = true; picks = true } label: {
                     ConnectTile(title: L10n.text("Add Folder"), status: "", connected: false, tint: .secondary) {
@@ -1442,6 +1449,47 @@ struct LibraryGrid: SwiftUI.Layout {
     }
 }
 
+#if !os(tvOS)
+/// A subscription card's switch. The page builds every card again whenever the store changes, and a switch built
+/// there came with a new binding each time, so SwiftUI updated the system switch of every card on the page at once: with
+/// hundreds of subscriptions the page stalled and a tap on a switch took seconds to answer (#7701, #7633). As its own
+/// view it is updated only when its subscription or the import state changes.
+private struct SubscriptionSwitch: View, Equatable {
+    let entry: SubscriptionEntry
+    let disabled: Bool
+    @Environment(Store.self) private var store
+
+    nonisolated static func == (a: Self, b: Self) -> Bool { a.entry == b.entry && a.disabled == b.disabled }
+
+    var body: some View {
+        Toggle(entry.title, isOn: Binding(get: { entry.enabled }, set: { on in Task { await store.setSubscription(entry, enabled: on) } }))
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .tint(.green)
+            .disabled(disabled)
+            .accessibilityIdentifier("sources.subscription.switch." + entry.title)
+    }
+}
+#endif
+
+#if os(iOS)
+/// The card's swipe to turn it on or off, updated only when its subscription changes, as `SubscriptionSwitch`.
+private struct SubscriptionSwipe: View, Equatable {
+    let entry: SubscriptionEntry
+    @Environment(Store.self) private var store
+
+    nonisolated static func == (a: Self, b: Self) -> Bool { a.entry == b.entry }
+
+    var body: some View { SwipeToToggle { Task { await store.setSubscription(entry, enabled: !entry.enabled) } } }
+}
+#endif
+
+/// A menu's items, made when the menu is about to show rather than each time the view that has the menu is drawn.
+struct DeferredMenuItems<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    var body: some View { content() }
+}
+
 // MARK: Hero
 
 /// The library at a glance: how many sources, from how many subscriptions and drives, a fan of their icons, and the
@@ -1465,7 +1513,7 @@ private struct LibraryHero: View {
     /// that count, and read by the page it rebuilt the whole Sources page each time, which jumped where it was scrolled
     /// to while Check Sources ran (#4481, #4507, #4435). Now only the banner redraws.
     let sites: [Site]
-    private var unavailable: Int { sites.filter { store.health(of: $0) == .failing }.count }
+    private var unavailable: Int { sites.filter(store.isFailing).count }
     let importing: Bool
     let browse: () -> Void
     let add: () -> Void
@@ -1915,6 +1963,20 @@ private struct SubscriptionCard: View {
     /// Room at the card's end for the switch laid over it (#5483), in the chevron's place.
     var reservesSwitch = false
     var body: some View {
+        // The counts and the time beside each other where both fit whole; on a narrow card (a phone held upright, the
+        // switch at its end) the time goes under the counts instead, where the two were cut to "…" side by side (#7655).
+        ViewThatFits(in: .horizontal) {
+            row(statusBeside: true)
+            row(statusBeside: false)
+        }
+        .padding(.horizontal, LibraryMetrics.padding).padding(.vertical, LibraryMetrics.padding * 0.85)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background { LibrarySurface(tint: .clear, focused: focused) }
+        .opacity(entry.enabled ? 1 : 0.7)
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder private func row(statusBeside: Bool) -> some View {
         let ink = FocusInk(focused: focused)
         let copy = store.documents[entry.address]
         let live = copy.map { $0.sites.isEmpty && !$0.lives.isEmpty } == true
@@ -1931,6 +1993,8 @@ private struct SubscriptionCard: View {
                     Text(detail(live: live, loaded: copy != nil)).font(LibraryFont.caption).foregroundStyle(ink.secondary)
                         .lineLimit(1).truncationMode(.middle)
                 }
+                // The name and file are cut to fit, so they don't decide which of the two rows fits.
+                .frame(minWidth: 0, idealWidth: 0, alignment: .leading)
                 if let copy, !copy.sites.isEmpty || !copy.lives.isEmpty {
                     HStack(spacing: 12) {
                         if !copy.sites.isEmpty { count(L10n.text("%lld sources", copy.sites.count), symbol: "l-grid", ink: ink) }
@@ -1938,6 +2002,10 @@ private struct SubscriptionCard: View {
                     }
                     .font(LibraryFont.caption)
                     .lineLimit(1)
+                    .fixedSize()
+                }
+                if !statusBeside {
+                    status(copy: copy, ink: ink, alignment: .leading).font(LibraryFont.caption).fixedSize()
                 }
             }
             // The same priority as the status: the two share a narrow card (a phone with large text), so neither the name
@@ -1946,9 +2014,12 @@ private struct SubscriptionCard: View {
             Spacer(minLength: 8)
             // At the end of the card, before its chevron: what's wrong first, then when the list was last fetched, so a
             // problem never hides the time. It shares the row with the name (both priority 1) rather than taking it all.
-            status(copy: copy, ink: ink)
-                .font(LibraryFont.caption)
-                .layoutPriority(1)
+            if statusBeside {
+                status(copy: copy, ink: ink)
+                    .font(LibraryFont.caption)
+                    .fixedSize()
+                    .layoutPriority(1)
+            }
             #if !os(tvOS)
             if reservesSwitch {
                 // The switch's own size, so the one laid over the card lines up with this room exactly.
@@ -1958,11 +2029,6 @@ private struct SubscriptionCard: View {
             }
             #endif
         }
-        .padding(.horizontal, LibraryMetrics.padding).padding(.vertical, LibraryMetrics.padding * 0.85)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background { LibrarySurface(tint: .clear, focused: focused) }
-        .opacity(entry.enabled ? 1 : 0.7)
-        .accessibilityElement(children: .combine)
     }
 
     #if os(tvOS)
@@ -2003,8 +2069,8 @@ private struct SubscriptionCard: View {
     /// A coloured dot and a few words: what's wrong, if anything, then when the list was last fetched. The time is the
     /// copy in use, from its last successful refresh: a failed one keeps the old copy, and a later success replaces it
     /// and clears the error. Refresh All skips switched-off subscriptions, so theirs stays when they were last updated.
-    @ViewBuilder private func status(copy: Subscription?, ink: FocusInk) -> some View {
-        let failing = sites.filter { store.health(of: $0) == .failing }.count
+    @ViewBuilder private func status(copy: Subscription?, ink: FocusInk, alignment: HorizontalAlignment = .trailing) -> some View {
+        let failing = sites.filter(store.isFailing).count
         let date = copy?.importedAt
         let issue: (Color, String)? = if store.subscriptionErrors[entry.address] != nil {
             (Brand.amber, L10n.text("Couldn't refresh"))
@@ -2018,7 +2084,7 @@ private struct SubscriptionCard: View {
         let (color, text): (Color, String) = if let issue { issue }
             else if let date { (.green, L10n.text("Updated %@", relative(date))) }
             else { (.gray, L10n.text("Not loaded yet")) }
-        VStack(alignment: .trailing, spacing: 3) {
+        VStack(alignment: alignment, spacing: 3) {
             HStack(spacing: 5) {
                 Circle().fill(color).frame(width: 6, height: 6)
                 Text(text).foregroundStyle(ink.secondary)
@@ -2029,7 +2095,7 @@ private struct SubscriptionCard: View {
             }
         }
         .lineLimit(1)
-        .multilineTextAlignment(.trailing)
+        .multilineTextAlignment(alignment == .leading ? .leading : .trailing)
     }
 
     /// "8 sec. ago": the short form, so the end of the card stays narrow.
@@ -2350,8 +2416,8 @@ extension CloudProvider {
         case .xunlei: "k-zap-cyan"
         }
     }
-    /// The drive whose files a signed-in tile opens; nil for one only plugins use (Aliyun Drive, Xunlei).
-    var filesDrive: CloudFilesDrive? {
+    /// The drive whose files a signed-in tile opens. Every drive has one (XunleiFilesTests.everyCloudDriveCardBrowses).
+    var filesDrive: CloudFilesDrive {
         switch self {
         case .quark: .quark
         case .uc: .uc
@@ -2361,7 +2427,8 @@ extension CloudProvider {
         case .guangya: .guangya
         case .yun139: .yun139
         case .baidu: .baidu
-        case .aliyun, .xunlei: nil
+        case .aliyun: .aliyun
+        case .xunlei: .xunlei
         }
     }
 }
@@ -3031,6 +3098,10 @@ struct TVAddSourcePage: View {
             TVSettingsSection(footer: L10n.text("Scan the code with your phone's camera, or open the address in a browser on a device on the same network.")) {
                 TVSettingsLink(title: L10n.text("Add from Another Device")) { LANAddView() }
             }
+            // A new Apple TV takes the whole setup from Yingxia on an iPhone or iPad instead.
+            TVSettingsSection(footer: L10n.text("Scan a code with an iPhone or iPad that has Yingxia to copy its setup here.")) {
+                TVSettingsLink(title: L10n.text("Copy from iPhone or iPad")) { BackupReceiveView() }
+            }
             TVSettingsSection(title: L10n.text("Address"), footer: store.importError ?? L10n.text("Type with the remote, or with your iPhone's keyboard when it offers to help.")) {
                 TVSettingsField(title: L10n.text("Subscription URL (TVBox JSON, M3U or TXT)"), text: $store.subscriptionAddress)
                 TVSettingsField(title: L10n.text("Name (optional)"), text: $store.subscriptionName)
@@ -3195,7 +3266,10 @@ struct KeepsScrollPosition: ViewModifier {
                     // Top is always valid, so land there rather than scroll the new, shorter content off screen.
                     guard let old, let new, old != new else { return }
                     scrolled.offset = 0
-                    position = ScrollPosition()
+                    // Assigning a fresh value only replaces the binding's model. A freshly pushed page can still
+                    // keep its invalid offset while SwiftUI lays out the shorter filtered content (#7194, #7379).
+                    // Ask the scroll position explicitly for the top so Music Sources cannot reopen on a blank page.
+                    position.scrollTo(edge: .top)
                 }
                 .onChange(of: lead) { old, new in
                     // Only once the summary is out of sight: at the top of the page it grows in view, as it should.

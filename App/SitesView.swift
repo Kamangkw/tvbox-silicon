@@ -1055,6 +1055,12 @@ extension Store {
     func health(of site: Site) -> SourceHealth.Status {
         subscription.map { SourceHealth.shared.status(site, origin: $0.origin) } ?? .unknown
     }
+
+    /// Whether `health(of:)` is `.failing`, for counts drawn on the Sources page: it reads only the cooldowns, so the
+    /// page isn't drawn again for every answer a source gives during a search or a check (#7428).
+    func isFailing(_ site: Site) -> Bool {
+        subscription.map { SourceHealth.shared.failing(site, origin: $0.origin) } ?? false
+    }
 }
 
 extension SourceHealth.Status {
@@ -2227,6 +2233,8 @@ struct SiteView: View {
     #endif
     /// Whether the list has been scrolled down: the back-to-top button shows then (#3156).
     @State private var scrolled = false
+    /// Bumped by pulling the Bilibili source's page down: its rows are asked again (`BilibiliShelves`).
+    @State private var bilibiliRefresh = 0
     private static let pageTop = "site.top"
     /// The Bilibili login this page loaded with; signing in or out reloads it with the account's lists.
     @State private var bilibiliLogin = BilibiliAccount.load().cookie
@@ -2326,7 +2334,14 @@ struct SiteView: View {
                         // The Bilibili source's home (#256): rows of the account's lists, live rooms and popular videos above
                         // the recommendations.
                         if site.isBilibili, folder == nil, browser.query.isEmpty, browser.category.isEmpty {
-                            BilibiliShelves(client: client, ready: browser.loaded && !browser.videos.isEmpty, login: bilibiliLogin) { id in
+                            BilibiliShelves(client: client, ready: browser.loaded && !browser.videos.isEmpty, login: bilibiliLogin,
+                                            onRefresh: {
+                                                // The refreshed rows sit further down the page: go back to the top, where
+                                                // they are seen (#7491). The recommendations under the heading are asked
+                                                // again too, as the button beside them says.
+                                                withAnimation(.smooth) { proxy.scrollTo(Self.pageTop, anchor: .top) }
+                                                startRequest { await home() }
+                                            }, refreshToken: bilibiliRefresh) { id in
                                 startRequest { await browser.load(.list(category: id, query: "", page: 1), client: client) }
                             }
                         }
@@ -2388,6 +2403,16 @@ struct SiteView: View {
                 }
                 .scrolledDown(past: 120, into: $scrolled)
                 #if !os(tvOS)
+                // Pull the Bilibili source's page down for new recommendations (#7491), as the button by their heading
+                // does: the rows and the recommendations on its home, or the list a category or search shows.
+                .refreshable(if: site.isBilibili) {
+                    if folder == nil, browser.query.isEmpty, browser.category.isEmpty {
+                        bilibiliRefresh += 1
+                        await home()
+                    } else {
+                        await browser.load(browser.request, client: client)
+                    }
+                }
                 // A floating back-to-top button once scrolled down (#3156). Not on tvOS: a button appearing
                 // in the corner would steal the remote's focus while scrolling.
                 .overlay(alignment: .bottomTrailing) {
@@ -3435,6 +3460,8 @@ struct VideoDetailView: View {
     private enum SourceChoice { case source(SourceTitleMatch.Candidate), searchAll }
     #endif
     @State private var synopsisExpanded = false
+    /// The title and synopsis in the app's language, when Translate under the synopsis was tapped (#6673).
+    @State private var translation = DetailTranslation()
     @State private var selectedFlag: String?
     /// 倒序: the episode lists show the last episode first. Remembered for every video.
     @AppStorage("episodesReversed") private var reversesEpisodes = false
@@ -3530,13 +3557,18 @@ struct VideoDetailView: View {
     private var fullPage: some View {
         Group {
             #if os(iOS)
-            if watchLayout { watchBody } else { pageBody }
+            // Boxed, as `watchEpisodes` below: unoptimized, each modifier under this Group kept a copy of the whole page's
+            // type on the stack (290 KB for this getter alone), and turning the phone (which swaps these two) or opening a
+            // title ran a Debug build past the iPhone's 1 MB main-thread stack (12-18; #3849, #4241).
+            if watchLayout { AnyView(watchBody) } else { AnyView(pageBody) }
             #elseif os(tvOS)
             if showsBilibiliTVPage { bilibiliTVPage } else if showsTVLoadingHero { tvLoadingHero } else { tvDetailPage }
             #else
             macPage
             #endif
         }
+        // Translate under the synopsis asks the device here, where Translation can ask to download a language (#6673).
+        .subtitleTranslation(active: translation.needsSession)
         #if os(iOS) && DEBUG
         // `-qaAllEpisodes 1` opens All once the episodes are in, for the picker's QA (#6279); `-qaAllEpisodes large`
         // opens it at full height, for `-qaAutoScroll`. On iPad, whose source page lists every episode, All comes up
@@ -4034,8 +4066,17 @@ struct VideoDetailView: View {
         return (fresh ?? detail).flatMap { ConfigCenter.page(of: $0, site: client.site) }
     }
     #endif
-    /// TMDB's story when it has one, else the source's synopsis.
+    /// The synopsis shown: translated while Translate is on (#6673).
     private func synopsisText(_ detail: Video) -> String {
+        let original = originalSynopsis(detail)
+        return translation.text(for: original) ?? original
+    }
+    /// The page's title shown: translated while Translate is on (#6673).
+    private func shownTitle(_ name: String) -> String { translation.text(for: currentVideo().name) ?? name }
+    /// The words Translate translates: the title and synopsis as the source gave them.
+    private func translatableTexts(_ detail: Video) -> [String] { [currentVideo().name, originalSynopsis(detail)] }
+    /// TMDB's story when it has one, else the source's synopsis.
+    private func originalSynopsis(_ detail: Video) -> String {
         // Shown in the app's script (`ContentText`): TMDB's story when it has one (its zh-TW may be
         // missing and fall back), else the source's own synopsis, which sources write in Simplified.
         if let story = tmdb.details?.story, !story.isEmpty { return ContentText.display(story) }
@@ -4185,14 +4226,23 @@ struct VideoDetailView: View {
                     .lineLimit(synopsisExpanded ? nil : synopsisLineLimit)
                     .fixedSize(horizontal: false, vertical: true)
                     .contentTransition(.opacity)
+                #if os(tvOS)
                 if text.count > 100 {
-                    let toggle = Button(L10n.text(synopsisExpanded ? "Show Less" : "Show Full Synopsis")) { synopsisExpanded.toggle() }
-                    #if os(tvOS)
-                    toggle.controlButton()
-                    #else
-                    toggle.buttonStyle(.plain).font(.subheadline.weight(.semibold)).frame(minHeight: 44, alignment: .leading)
-                    #endif
+                    Button(L10n.text(synopsisExpanded ? "Show Less" : "Show Full Synopsis")) { synopsisExpanded.toggle() }.controlButton()
                 }
+                #else
+                // Translate beside Show Full Synopsis (#6673), when the words are in another language.
+                let texts = translatableTexts(detail)
+                if text.count > 100 || translation.phase != .original || translation.offers(texts) {
+                    HStack(alignment: .top, spacing: 20) {
+                        if text.count > 100 {
+                            Button(L10n.text(synopsisExpanded ? "Show Less" : "Show Full Synopsis")) { synopsisExpanded.toggle() }
+                                .buttonStyle(.plain).font(.subheadline.weight(.semibold)).frame(minHeight: 44, alignment: .leading)
+                        }
+                        DetailTranslateButton(translation: translation, texts: texts)
+                    }
+                }
+                #endif
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             // Full width, so Down from the banner's buttons reaches Show Full Synopsis wherever they sit.
@@ -4400,7 +4450,7 @@ struct VideoDetailView: View {
     /// The source's cover in TMDB's banner shape, so the page keeps its layout when TMDB's backdrop fades in, and for
     /// titles TMDB doesn't have.
     private var hero: some View {
-        PosterBanner(poster: video.poster, headers: video.posterHeaders, title: video.displayName, subtitle: video.displayRemarks,
+        PosterBanner(poster: video.poster, headers: video.posterHeaders, title: shownTitle(video.displayName), subtitle: video.displayRemarks,
                      aspect: $artAspect) { playControl }
             .frame(height: bannerHeight)
     }
@@ -4456,7 +4506,7 @@ struct VideoDetailView: View {
                     // As tall as the 2:3 poster, so the buttons line up with its bottom edge.
                     MinHeightLayout(minHeight: posterWidth * 1.5) {
                         VStack(alignment: .leading, spacing: 12) {
-                            Text(video.displayName).font(.title3.weight(.bold)).fixedSize(horizontal: false, vertical: true)
+                            Text(shownTitle(video.displayName)).font(.title3.weight(.bold)).fixedSize(horizontal: false, vertical: true)
                             if !video.remarks.isEmpty { Text(video.displayRemarks).font(.subheadline).foregroundStyle(.secondary) }
                             tagCapsules
                             if !ratingFacts.isEmpty || !ratingValues.isEmpty {
@@ -4911,7 +4961,8 @@ struct VideoDetailView: View {
             if !fullScreen {
                 VStack(spacing: 0) {
                     Color.clear.frame(height: playerHeight)
-                    ScrollView { watchDetails.padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 24) }
+                    // Boxed: the details' deep type, copied by each of the page's modifiers below, made this getter 140 KB.
+                    ScrollView { AnyView(watchDetails.padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 24)) }
                         .scrollIndicators(.never)
                         #if DEBUG
                         .modifier(QAScrollToFoot())
@@ -5094,7 +5145,7 @@ struct VideoDetailView: View {
                 }
             } else {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(currentVideo().name).font(.title3.weight(.bold)).fixedSize(horizontal: false, vertical: true)
+                    Text(shownTitle(currentVideo().name)).font(.title3.weight(.bold)).fixedSize(horizontal: false, vertical: true)
                     if !watchFacts.isEmpty {
                         Text(watchFacts).font(.footnote).foregroundStyle(.secondary).lineLimit(2).contentTransition(.opacity)
                     }
@@ -5160,6 +5211,7 @@ struct VideoDetailView: View {
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("detail.synopsis")
+            DetailTranslateButton(translation: translation, texts: translatableTexts(detail))
         }
     }
 
@@ -5730,6 +5782,11 @@ extension VideoDetailView {
                 withAnimation(.smooth(duration: 0.2)) { queuedNotice = count }
                 Task { try? await Task.sleep(for: .seconds(6)); withAnimation(.smooth(duration: 0.2)) { queuedNotice = nil } }
             }
+            #if !os(tvOS)
+            // The page's white text is inherited by the sheet, whose background follows the app: in light
+            // mode the title and episodes were white on white (#7606). As All Episodes, the app's look back.
+            .modifier(AppColorScheme(scheme: embed.appColorScheme))
+            #endif
         }
         .overlay { qualityDialog }
         .onChange(of: choosingQuality) { _, open in if !open && !busy { loadingEpisode = nil } }
@@ -6692,7 +6749,12 @@ private struct TVCoverBackdrop: View {
         .ignoresSafeArea()
         .animation(.easeInOut(duration: 0.35), value: frosted)
         .animation(.easeInOut(duration: 0.4), value: image != nil)
-        .task(id: url) { if let url { image = await TMDBArtwork.load(url, maxPixels: 1600, headers: headers) } }
+        .task(id: url) {
+            guard let url else { return }
+            let loaded = await TMDBArtwork.load(url, maxPixels: 1600, headers: headers)
+            // Over black first: the opaque blur leaves a transparent cover's outline as holes in the page.
+            image = await Task.detached(priority: .utility) { loaded.map(OpaqueArtwork.onBlack) }.value
+        }
     }
 }
 #endif
@@ -6783,7 +6845,7 @@ extension VideoDetailView {
         return MacVideoHero(height: height, width: width, backdrop: backdrop ?? video.poster,
                             backdropHeaders: backdrop == nil ? video.posterHeaders : [:]) {
             VStack(alignment: .leading, spacing: 8) {
-                HeroTitleArt(logo: tmdb.details?.logo, name: tmdb.details?.name ?? currentVideo().name,
+                HeroTitleArt(logo: tmdb.details?.logo, name: tmdb.details?.name ?? shownTitle(currentVideo().name),
                              fontSize: 40, logoHeight: 96, logoMaxWidth: 420, textMaxWidth: 760)
                 // A line kept while the facts load, so the hero doesn't move when they come in.
                 FactsLine(values: ratingValues, size: 15) {
@@ -6814,7 +6876,13 @@ extension VideoDetailView {
                 }
             }
         } side: {
-            if !text.isEmpty { MacHeroSynopsis(text: text) }
+            if !text.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    MacHeroSynopsis(text: text)
+                    // Translate under the synopsis (#6673), when it is in another language.
+                    if let detail { DetailTranslateButton(translation: translation, texts: translatableTexts(detail)) }
+                }
+            }
         }
     }
 
@@ -7248,3 +7316,13 @@ private struct PlateSpinner: View {
         #endif
     }
 }
+
+#if !os(tvOS)
+extension View {
+    /// Pull to refresh on a page that offers it; any other page keeps the plain scroll, with no spinner that does nothing.
+    /// `enabled` must not change while the view lives: the scroll view would be made anew.
+    @ViewBuilder func refreshable(if enabled: Bool, action: @escaping @MainActor @Sendable () async -> Void) -> some View {
+        if enabled { refreshable { await action() } } else { self }
+    }
+}
+#endif

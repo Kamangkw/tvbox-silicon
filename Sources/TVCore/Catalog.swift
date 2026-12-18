@@ -227,7 +227,9 @@ public struct Video: Identifiable, Hashable, Sendable, Codable {
                 let parts = item.split(separator: "$", maxSplits: 1).map(String.init)
                 episodes.append(Episode(id: "\(groupIndex)-\(index)", name: parts.count == 2 ? HTMLText.name(parts[0]) : L10n.text("Play"), address: parts.last ?? item, flag: flag, videoID: id))
             }
-            groups.append(episodes)
+            // A line listed in neither direction (E01, E08, …) is put in episode-number order (#7550);
+            // ascending and newest-first lines keep the source's order.
+            groups.append(EpisodeLabels.inNumberOrder(episodes))
         }
         // Collection APIs often list a web player group (".../share/<id>") before the m3u8 group of the
         // same episodes, so groups of direct media come first and are what playback starts with.
@@ -832,7 +834,8 @@ public struct CatalogClient: Sendable {
     /// `parser + page`, type 1 asks that JSON service, type 2 and 3 fail, and type 4 races
     /// every type 0 and type 1 parser. A flag list on a parser limits that type to the
     /// parsers that contain the episode flag; if none contain it, that type uses them all.
-    /// Any other page runs the HTML and JSON fast path first, then sniffs the page.
+    /// Any other page runs the HTML and JSON fast path first (its JSON parsers under the
+    /// same flag rule), then sniffs the page.
     /// The 15 second clock belongs to the sniffer, not to this function.
     ///
     /// A client sniffer wins. Otherwise the process-wide `WebSniff.current` is used.
@@ -896,7 +899,7 @@ public struct CatalogClient: Sendable {
                 throw Self.webDetectionError
             }
         }
-        if let found = await WebPlayback.resolve(page: choice.address, headers: plan.headers, parses: parses, http: http) {
+        if let found = await WebPlayback.resolve(page: choice.address, headers: plan.headers, parses: parses, flag: plan.group, http: http) {
             return Channel(name: choice.name, group: plan.group, url: found.url, headers: found.headers)
         }
         return try await sniff(plan, choice: choice, target: choice.address, headers: plan.headers, click: plan.click)

@@ -192,6 +192,7 @@ struct CatalogRatings: View {
     var facts: [String]? = nil
     var firstFactOnly = false
     var factsColor = Color.primary.opacity(0.56)
+    var badgeColor = Color.primary.opacity(0.8)
     /// The facts are cut short rather than given up for a badge (`CardFactsLine.keepsFacts`).
     var keepsFacts = false
     /// Bangumi's score, for the airing calendar's anime.
@@ -207,7 +208,7 @@ struct CatalogRatings: View {
         Group {
             if let facts {
                 CardFactsLine(facts: facts, values: values, size: size, firstFactOnly: firstFactOnly,
-                              factsColor: factsColor, keepsFacts: keepsFacts)
+                              factsColor: factsColor, badgeColor: badgeColor, keepsFacts: keepsFacts)
             } else {
                 RatingBadgeRow(values: values, size: size, limit: compact ? 2 : .max, onPicture: onPicture)
             }
@@ -1091,7 +1092,7 @@ struct PosterBanner<Actions: View>: View {
             let artWidth = min(max(size.height - inset * 2, 60) * ratio, size.width * 0.4)
             ZStack(alignment: .bottomLeading) {
                 Color(white: 0.12)
-                PosterImage(url: poster, headers: headers)
+                PosterImage(url: poster, headers: headers, symbol: nil)
                     .frame(width: size.width, height: size.height).clipped()
                     .blur(radius: 40).scaleEffect(1.35)
                     .overlay(Color.black.opacity(0.35))
@@ -1169,6 +1170,8 @@ struct TMDBEpisodeTile: View {
     /// The show's pictures (`TMDBLookup.episodeBackdrops`), for an episode without a still: taken in turn by episode
     /// number, so a show with several doesn't repeat one picture down the row.
     var backdrops: [URL] = []
+    /// The headers `backdrops` want, when they are the source's own cover rather than TMDB's pictures.
+    var backdropHeaders: [String: String] = [:]
     /// One line under the picture, TMDB's title then the name: the player's compact Episodes tab.
     var oneLine = false
     var showsOverview = false
@@ -1191,7 +1194,7 @@ struct TMDBEpisodeTile: View {
                         // Fitted to the tile: a backdrop fills it as before, and a portrait cover standing in for one
                         // (the player's, for a video TMDB doesn't know) shows whole over a blur of itself, not cut
                         // to its middle band.
-                        PosterImage(url: backdrop, symbol: "play.rectangle", shape: 16.0 / 9.0).coverOverlay { EpisodeNumberArt(name: shownName, onImage: true) }
+                        PosterImage(url: backdrop, headers: backdropHeaders, symbol: "play.rectangle", shape: 16.0 / 9.0).coverOverlay { EpisodeNumberArt(name: shownName, onImage: true) }
                     } else {
                         EpisodeNumberArt(name: shownName).overlay { CoverOverlayStack() }
                     }
@@ -1452,10 +1455,22 @@ struct TMDBArtwork: View {
         cache.totalCostLimit = 64 * 1024 * 1024
         return cache
     }()
-    final class Box { let image: CGImage; init(_ image: CGImage) { self.image = image } }
+    /// A decoded image and the size it was decoded at: a small decode must not answer a large request, or a
+    /// backdrop first cached at a brand card's 100 pixels stayed blurry on the detail page that asks for 2400.
+    final class Box {
+        let image: CGImage
+        let maxPixels: Int
+        init(_ image: CGImage, maxPixels: Int) { self.image = image; self.maxPixels = maxPixels }
+    }
 
     /// The decoded image if it is already in memory, so a lazy view reappearing draws it on its first frame.
     static func cached(_ url: URL) -> CGImage? { cache.object(forKey: url as NSURL)?.image }
+
+    /// The cached image when it was decoded at least as large as `maxPixels`, so it can answer that request.
+    private static func cached(_ url: URL, atLeast maxPixels: Int) -> CGImage? {
+        guard let box = cache.object(forKey: url as NSURL), box.maxPixels >= maxPixels else { return nil }
+        return box.image
+    }
 
     private var shown: CGImage? {
         if let loaded, loaded.url == url { return loaded.image }
@@ -1470,8 +1485,8 @@ struct TMDBArtwork: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: url) {
-            if let cached = Self.cached(url) { show(cached); return }
+        .task(id: "\(url.absoluteString)|\(maxPixels)") {
+            if let cached = Self.cached(url, atLeast: maxPixels) { show(cached); return }
             let decoded = await Self.load(url, maxPixels: maxPixels, headers: headers)
             guard !Task.isCancelled else { return }
             guard let decoded else { onFailure?(); return }
@@ -1481,12 +1496,17 @@ struct TMDBArtwork: View {
 
     /// Downloads and decodes `url` into the shared cache off the main thread; nil when it doesn't load.
     static func load(_ url: URL, maxPixels: Int, headers: [String: String] = [:]) async -> CGImage? {
-        if let cached = cache.object(forKey: url as NSURL) { return cached.image }
+        if let cached = cached(url, atLeast: maxPixels) { return cached }
         var request = URLRequest(url: url)
         for (field, value) in headers { request.setValue(value, forHTTPHeaderField: field) }
         guard let (data, _) = try? await MetadataProxy.data(for: request), !Task.isCancelled else { return nil }
         guard let decoded = await Task.detached(priority: .utility) { Self.decode(data, maxPixels: maxPixels) }.value else { return nil }
-        cache.setObject(Box(decoded), forKey: url as NSURL, cost: decoded.bytesPerRow * decoded.height)
+        // A larger decode of the same picture may have landed while this one ran: it stays, and answers here too.
+        if let larger = cached(url, atLeast: maxPixels) { return larger }
+        // Decoded below the size asked for, the source itself is that small: it answers every larger request too,
+        // rather than downloading again on each appearance.
+        let decodedAt = max(decoded.width, decoded.height) < maxPixels ? Int.max : maxPixels
+        cache.setObject(Box(decoded, maxPixels: decodedAt), forKey: url as NSURL, cost: decoded.bytesPerRow * decoded.height)
         return decoded
     }
 

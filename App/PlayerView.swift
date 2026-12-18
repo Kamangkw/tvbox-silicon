@@ -136,6 +136,7 @@ struct PlaybackView: View {
     @AppStorage(VideoEnhancement.hdrKey) private var convertsToHDR = false
     #if os(tvOS)
     @AppStorage(PlaybackInfo.key) private var showsPlaybackInfo = false
+    @StoredSetting(NetworkSpeedReadout.key) private var showsNetworkSpeed = false
     /// The speed picked for this title (#3813), which the session can change as an episode begins.
     private var playbackSpeed: Float { session.chosenSpeed }
     /// Picture › Fill Screen, kept like the iPhone's Fit and Fill (#3737): a choice held only by this screen went back to
@@ -162,6 +163,9 @@ struct PlaybackView: View {
     /// With Start in Full Screen on, a player that opens as its own screen (a Discover search, say, rather than a
     /// watch page) turns for the video the moment its picture appears. Watch pages apply it on their own.
     @StoredSetting(WatchPage.fullScreenKey) private var startsFullScreen = false
+    /// Start in Full Screen already turned this player once: later episodes leave the phone as the
+    /// viewer left it, instead of turning landscape again after they turned it back upright.
+    @State private var turnedForStart = false
     #endif
 
     private var chromeVisible: Bool {
@@ -252,8 +256,13 @@ struct PlaybackView: View {
                     DriveCopyNotice(session: session, top: 0)
                 }
             }
-            .animation(.smooth(duration: 0.25), value: session.driveCopyNotice)
+            .animation(.smooth(duration: 0.25), value: session.playerNotice)
             .animation(.easeInOut(duration: 0.3), value: transportBar.visible)
+            // The network speed line (#2261): in the title-safe corner across from the info panel, with or without the bar.
+            if showsNetworkSpeed && session.error == nil {
+                PlaybackSpeedReadout(session: session)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            }
             // Where the transport bar's title would be: the picture stays clear in the middle.
             Group {
                 if backArmed {
@@ -356,6 +365,7 @@ struct PlaybackView: View {
         #endif
         .onAppear {
             #if os(macOS)
+            macRemote.step = { [store, session, channel] back in store.step(back: back, from: channel, session: session) }
             macRemote.start(session, title: channel.name)
             #endif
             #if os(iOS)
@@ -455,8 +465,9 @@ struct PlaybackView: View {
         // as the watch page's player does. Watch pages apply the setting themselves, so only the standalone player
         // on a compact phone screen (not iPad or iPhone Duo's inner display).
         .onChange(of: session.showsPicture) { _, showing in
-            guard showing, startsFullScreen, playerLayout == .screen, session.error == nil,
+            guard showing, startsFullScreen, !turnedForStart, playerLayout == .screen, session.error == nil,
                   PlayerOrientation.available, horizontalSizeClass == .compact || verticalSizeClass == .compact else { return }
+            turnedForStart = true
             let landscape = DownloadPortraitPlayback.startsPortrait(for: channel.url)
                 ? false : FullScreenOrientation.current().landscape(pictureLandscape: session.pictureLandscape)
             PlayerOrientation.set(landscape: landscape)
@@ -467,7 +478,13 @@ struct PlaybackView: View {
         .onChange(of: session.catalogDanmaku.enabled) { _, value in showsDanmaku = value }
         #if os(macOS)
         .onChange(of: session.paused) { _, _ in macRemote.refresh(session, title: nil) }
-        .onChange(of: channel) { _, channel in macRemote.refresh(session, title: channel.name) }
+        // Control Centre extrapolates the position from the last rate: a speed change must re-anchor it.
+        .onChange(of: session.chosenSpeed) { _, _ in macRemote.refresh(session, title: nil) }
+        .onChange(of: session.boost) { _, _ in macRemote.refresh(session, title: nil) }
+        .onChange(of: channel) { _, channel in
+            macRemote.step = { [store, session] back in store.step(back: back, from: channel, session: session) }
+            macRemote.refresh(session, title: channel.name)
+        }
         #endif
         .onDisappear {
             #if os(macOS)
@@ -2130,6 +2147,9 @@ private struct NativePlayerView: UIViewControllerRepresentable {
         let info = info
         more.append(UIAction(title: L10n.text("Show Video Info"), image: MenuIcon.uiImage("info.circle"),
                              state: info.wrappedValue ? .on : .off) { _ in info.wrappedValue.toggle() })
+        let speedOn = UserDefaults.standard.bool(forKey: NetworkSpeedReadout.key)
+        more.append(UIAction(title: L10n.text("Show Network Speed"), image: MenuIcon.uiImage("speedometer"),
+                             state: speedOn ? .on : .off) { _ in UserDefaults.standard.set(!speedOn, forKey: NetworkSpeedReadout.key) })
         // Our Audio goes on the bar, after the subtitle files, while the bar has room for it and More: behind More nobody
         // found the track details, only AVKit's language-only list. On a full bar it leads More.
         if let audioMenu {
@@ -2699,7 +2719,7 @@ enum MacPlayerWindowSize: String, CaseIterable, Sendable {
     private func arrowReleased(skips: Bool) {
         arrowWait?.cancel(); arrowWait = nil
         switch arrow.release() {
-        case .tap: if skips { session?.skip(10) }
+        case .tap: if skips { session?.skip(SkipInterval.current()) }
         case .held: session?.setBoost(nil)
         case .stray: break
         }
@@ -3155,6 +3175,7 @@ private struct DesktopPlaybackView: View {
     /// The live channel's program guide (#4170).
     @State private var showsGuide = false
     @AppStorage(PlaybackInfo.key) private var showsPlaybackInfo = false
+    @StoredSetting(NetworkSpeedReadout.key) private var showsNetworkSpeed = false
     /// Devices with Yingxia open, for the Play On button; and the one the video was sent to.
     @State private var tvBrowser = PlayOnBrowser()
     @State private var playingOn: String?
@@ -3220,7 +3241,7 @@ private struct DesktopPlaybackView: View {
                 }
                 // In with a fade; out through the dots as the video comes in (DotLeave).
                 .animation(waitContent == nil ? nil : .easeInOut(duration: 0.7), value: waitContent == nil)
-                if showsDanmaku && !session.danmaku.isEmpty { DanmakuOverlay(player: session.player, comments: session.danmaku, opacity: session.danmakuOpacity, revision: session.danmakuRevision).ignoresSafeArea() }
+                if showsDanmaku && !session.danmaku.isEmpty { DanmakuOverlay(player: session.player, comments: session.danmaku, opacity: session.danmakuOpacity, revision: session.danmakuRevision, engine: session.mpv).ignoresSafeArea() }
                 SubtitleOverlay(cues: session.subtitles, fills: fillsFrame, aspectRatio: picture.aspect.ratio).ignoresSafeArea()
                 if pip.active { pipPlaceholder }
                 // Over the logo and the seek bar while they show.
@@ -3261,7 +3282,14 @@ private struct DesktopPlaybackView: View {
                     }
                 }
                 .animation(.easeOut(duration: 0.2), value: showsChrome)
-                .animation(.smooth(duration: 0.25), value: session.driveCopyNotice)
+                .animation(.smooth(duration: 0.25), value: session.playerNotice)
+                // The network speed line (#2261): the top corner across from the info panel, under the buttons while they show.
+                if showsNetworkSpeed && session.error == nil && playingOn == nil {
+                    PlaybackSpeedReadout(session: session)
+                        .padding(.trailing, 16).padding(.top, showsChrome ? 60 : 16)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                        .animation(.easeOut(duration: 0.2), value: showsChrome)
+                }
                 // Over the picture, clear of the subtitles at the bottom, which the viewer watches while syncing.
                 Group {
                     if showsSync && session.error == nil && playingOn == nil {
@@ -3350,7 +3378,8 @@ private struct DesktopPlaybackView: View {
             if UserDefaults.standard.bool(forKey: "qaPlayerFullScreen") { fullScreen = true }
             window.pressVolumeKeysForQA()
             #endif
-            clock.attach(session.player)
+            // As on iOS: attach to the engine already playing, not always AVPlayer.
+            if let mpv = session.mpv { clock.attach(mpv) } else { clock.attach(session.player) }
             pip.subtitles = session.subtitles
             pip.enhancer = session.enhancer
         }
@@ -3739,6 +3768,7 @@ private struct DesktopOptionsMenu: View, Equatable {
     @AppStorage(VideoEnhancement.smoothKey) private var smoothsVideo = false
     @AppStorage(VideoEnhancement.hdrKey) private var convertsToHDR = false
     @AppStorage(PlaybackInfo.key) private var showsPlaybackInfo = false
+    @StoredSetting(NetworkSpeedReadout.key) private var showsNetworkSpeed = false
     @StoredSetting(PlaybackTags.key) private var showsTags = true
     @StoredSetting(PlayerStatusBadge.macKey) private var showsStatus = false
     @StoredSetting(BatteryPercentage.key) private var batteryPercentage = false
@@ -3786,6 +3816,7 @@ private struct DesktopOptionsMenu: View, Equatable {
         .pickerStyle(.menu)
         Toggle(L10n.text("Float on Top"), isOn: $floats)
         Toggle(L10n.text("Show Video Info"), isOn: $showsPlaybackInfo)
+        Toggle(L10n.text("Show Network Speed"), isOn: $showsNetworkSpeed)
         Toggle(L10n.text("Show Video Tags"), isOn: $showsTags)
         // Only in full screen, where the menu bar's clock and battery are hidden (#3327).
         Toggle(L10n.text("Show Time and Battery in Full Screen"), isOn: $showsStatus)
@@ -4223,7 +4254,8 @@ extension Store {
     Task { [weak store, weak session] in
         while let store, let session, store.playing == channel, store.precacheNext, store.autoPlayNext {
             if session.duration > 0, session.position >= session.duration * Double(store.precacheProgress) / 100 {
-                store.precacheNextAhead(after: channel, position: session.position, duration: session.duration)
+                store.precacheNextAhead(after: channel, position: session.position, duration: session.duration,
+                                        bytesPerSecond: session.transfer.required)
             }
             try? await Task.sleep(for: .seconds(5))
         }
@@ -4256,6 +4288,9 @@ struct PlaybackInfoPanel: View {
     let session: PlaybackSession
     @State private var info = PlaybackInfo()
     @State private var sampler = PlaybackInfoSampler()
+    /// Hide Video Info After (#3035): seconds it stays each time it shows, 0 for as long as it shows.
+    @StoredSetting(PlaybackInfoHide.key) private var hideAfter = 0.0
+    @State private var expired = false
 
     private struct Row: Identifiable { let id: String; let text: String }
 
@@ -4287,14 +4322,18 @@ struct PlaybackInfoPanel: View {
         .shadow(color: .black.opacity(0.8), radius: Metrics.edge * 2.5, y: Metrics.edge)
         .shadow(color: .black.opacity(0.55), radius: Metrics.edge * 8)
         .drawingGroup()
-        .opacity(rows.isEmpty ? 0 : 1)
+        .opacity(rows.isEmpty || expired ? 0 : 1)
         .animation(.smooth(duration: 0.25), value: rows.map(\.id))
+        .animation(.smooth(duration: 0.4), value: expired)
         .environment(\.colorScheme, .dark)
         .allowsHitTesting(false)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("player.info")
         .task {
+            let shown = ContinuousClock.now
             while !Task.isCancelled {
+                // Gone after the chosen time: nothing more is read until it shows again.
+                if hideAfter > 0, ContinuousClock.now - shown >= .seconds(hideAfter) { expired = true; return }
                 await refresh()
                 try? await Task.sleep(for: .seconds(1))
             }
@@ -4311,6 +4350,44 @@ struct PlaybackInfoPanel: View {
         static let font: CGFloat = 21, spacing: CGFloat = 6, padding: CGFloat = 14, icon: CGFloat = 28, edge: CGFloat = 1.4
         #else
         static let font: CGFloat = 11.5, spacing: CGFloat = 3, padding: CGFloat = 8, icon: CGFloat = 15, edge: CGFloat = 0.8
+        #endif
+    }
+}
+
+/// Settings › Playback › Show Network Speed (#2261, #6831): what arrives and what the video plays at, on one small line
+/// in a corner of the picture, apart from the full Video Info. It reads the session's own once-a-second transfer
+/// sample (every engine fills it), so it asks the network for nothing and redraws at most once a second.
+struct PlaybackSpeedReadout: View {
+    let session: PlaybackSession
+    @State private var text: String?
+
+    var body: some View {
+        Text(text ?? " ")
+            .font(.system(size: Metrics.font, weight: .medium)).monospacedDigit()
+            .foregroundStyle(.white.opacity(0.92))
+            .lineLimit(1)
+            // Each letter outlined, as the info panel's lines are (#5376): readable over a white scene without a box.
+            .shadow(color: .black, radius: Metrics.edge)
+            .shadow(color: .black.opacity(0.7), radius: Metrics.edge * 4)
+            .opacity(text == nil ? 0 : 1)
+            .environment(\.colorScheme, .dark)
+            .allowsHitTesting(false)
+            .accessibilityIdentifier("player.networkSpeed")
+            .task {
+                while !Task.isCancelled {
+                    let transfer = session.transfer
+                    let next = NetworkSpeedReadout.text(bitrate: transfer.required.map { $0 * 8 }, download: transfer.bytesPerSecond)
+                    if next != text { text = next }
+                    try? await Task.sleep(for: .seconds(1))
+                }
+            }
+    }
+
+    private enum Metrics {
+        #if os(tvOS)
+        static let font: CGFloat = 21, edge: CGFloat = 1.4
+        #else
+        static let font: CGFloat = 11.5, edge: CGFloat = 0.8
         #endif
     }
 }
@@ -5201,6 +5278,9 @@ private extension View {
 @MainActor final class MacNowPlaying {
     private var targets: [(MPRemoteCommand, Any)] = []
     private var jumps: NSObjectProtocol?
+    /// The player's Previous and Next (`Store.step`) for the channel on screen, for the keyboard's previous and next
+    /// keys (#5412); set again whenever the channel changes.
+    var step: ((_ back: Bool) -> PlayerStep?)?
 
     func start(_ session: PlaybackSession, title: String) {
         guard targets.isEmpty else { return }
@@ -5220,10 +5300,23 @@ private extension View {
         on(commands.playCommand) { if $0.paused { $0.togglePlayback() } }
         on(commands.pauseCommand) { $0.player.pause() }
         on(commands.togglePlayPauseCommand) { $0.togglePlayback() }
-        commands.skipForwardCommand.preferredIntervals = [10]
-        commands.skipBackwardCommand.preferredIntervals = [10]
-        on(commands.skipForwardCommand) { $0.skip(10) }
-        on(commands.skipBackwardCommand) { $0.skip(-10) }
+        commands.skipForwardCommand.preferredIntervals = [NSNumber(value: SkipInterval.current())]
+        commands.skipBackwardCommand.preferredIntervals = [NSNumber(value: SkipInterval.current())]
+        on(commands.skipForwardCommand) { $0.skip(SkipInterval.current()) }
+        on(commands.skipBackwardCommand) { $0.skip(-SkipInterval.current()) }
+        // ⏮ and ⏭ on the keyboard: the previous or next episode, file or channel, as the player's own buttons.
+        for back in [true, false] {
+            let command = back ? commands.previousTrackCommand : commands.nextTrackCommand
+            command.isEnabled = true
+            let target = command.addTarget { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let step = self?.step?(back), !step.busy else { return .noSuchContent }
+                    step.go()
+                    return .success
+                }
+            }
+            targets.append((command, target))
+        }
         // A seek from the scrubber or the keyboard moves the clock the system extrapolates from the last rate.
         jumps = NotificationCenter.default.addObserver(forName: AVPlayerItem.timeJumpedNotification, object: nil, queue: .main) { [weak self, weak session] note in
             let jumped = (note.object as? AVPlayerItem).map(ObjectIdentifier.init)
@@ -5241,7 +5334,10 @@ private extension View {
         let center = MPNowPlayingInfoCenter.default()
         var info = center.nowPlayingInfo ?? [:]
         if let title { info[MPMediaItemPropertyTitle] = title }
-        info[MPNowPlayingInfoPropertyPlaybackRate] = session.paused ? 0.0 : Double(session.mpv == nil ? session.player.rate : session.chosenSpeed)
+        info[MPNowPlayingInfoPropertyPlaybackRate] = session.paused ? 0.0 : Double(session.boost ?? (session.mpv == nil ? session.player.rate : session.chosenSpeed))
+        let commands = MPRemoteCommandCenter.shared()
+        commands.skipForwardCommand.preferredIntervals = [NSNumber(value: SkipInterval.current())]
+        commands.skipBackwardCommand.preferredIntervals = [NSNumber(value: SkipInterval.current())]
         let elapsed = session.currentSeconds
         if elapsed.isFinite { info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed }
         if session.hasTimeline, let duration = session.mpv?.duration ?? session.player.currentItem?.duration.seconds, duration.isFinite {
@@ -5269,7 +5365,7 @@ struct DriveCopyNotice: View {
     let session: PlaybackSession
     var top: CGFloat = 16
     var body: some View {
-        if let notice = session.driveCopyNotice {
+        if let notice = session.playerNotice {
             HStack(spacing: 10) {
                 Image(systemName: "icloud.slash").foregroundStyle(.orange)
                 Text(notice).fixedSize(horizontal: false, vertical: true)
