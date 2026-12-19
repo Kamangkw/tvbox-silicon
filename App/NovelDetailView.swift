@@ -552,7 +552,10 @@ struct NovelRow: View {
                 HStack(spacing: 8) {
                     Text(title).font(.body.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
                     Spacer(minLength: 8)
-                    Text(detail).font(.callout).foregroundStyle(.secondary).lineLimit(1).fixedSize()
+                    // Truncates when the row runs out of room, as the name does: fixed at its full width, a long
+                    // detail (a copy's remarks under Change Source, #7863) pushed the name out of the row and the
+                    // row past the screen's edge. A short one still shows whole: the stack sizes it first.
+                    Text(detail).font(.callout).foregroundStyle(.secondary).lineLimit(1)
                 }
                 if let note { Text(note).font(.footnote).foregroundStyle(.secondary).lineLimit(1) }
             }
@@ -688,9 +691,9 @@ struct NovelSourcePicker: View {
         guard !searching else { return }
         // Picking an unusable source and reopening the picker re-searched every source (#2971). Reuse what the
         // last search found for this title; the button still forces a fresh search.
-        if !refresh, let cached = store.sourceAlternatives[book.name] {
-            found = cached
-            return
+        if !refresh, let cached = store.sourceAlternatives[book.match], !cached.isEmpty {
+            found = cached.filter { $0.match == book.match || (book.author.isEmpty && NovelBookNameMatch.same($0.name, book.name)) }
+            if !found.isEmpty { return }
         }
         searching = true; searched = 0
         defer { searching = false }
@@ -700,7 +703,9 @@ struct NovelSourcePicker: View {
                 found += books.filter { $0.match == book.match || (book.author.isEmpty && NovelBookNameMatch.same($0.name, book.name)) }
             }
         }
-        store.sourceAlternatives[book.name] = found
+        // An empty answer (offline, every source down) is not kept: caching it left the picker with
+        // only the current source on every later visit, long after the network came back.
+        if !found.isEmpty { store.sourceAlternatives[book.match] = found }
     }
 }
 

@@ -2405,13 +2405,19 @@ struct SiteView: View {
                 #if !os(tvOS)
                 // Pull the Bilibili source's page down for new recommendations (#7491), as the button by their heading
                 // does: the rows and the recommendations on its home, or the list a category or search shows.
+                // The pull's own task is cancelled once the page empties for the new answer (the scroll view's content
+                // changes under it): the load stopped there and the skeleton stayed for good. The load runs on the
+                // page's request task instead, and the pull's spinner waits for it.
                 .refreshable(if: site.isBilibili) {
-                    if folder == nil, browser.query.isEmpty, browser.category.isEmpty {
-                        bilibiliRefresh += 1
-                        await home()
-                    } else {
-                        await browser.load(browser.request, client: client)
+                    startRequest {
+                        if folder == nil, browser.query.isEmpty, browser.category.isEmpty {
+                            bilibiliRefresh += 1
+                            await home()
+                        } else {
+                            await browser.load(browser.request, client: client)
+                        }
                     }
+                    await requestTask?.value
                 }
                 // A floating back-to-top button once scrolled down (#3156). Not on tvOS: a button appearing
                 // in the corner would steal the remote's focus while scrolling.
@@ -3476,9 +3482,6 @@ struct VideoDetailView: View {
     #if os(macOS)
     /// Scrolled past the hero, so the toolbar shows the title the hero showed.
     @State private var macPastHero = false
-    /// The backdrop's sampled colour, so the toolbar's back chevron stays legible over a bright cover (#3713):
-    /// dark art keeps the dark toolbar, bright art takes the light one, as Discover's title page does.
-    @State private var macPaint: DiscoverPaint?
     #endif
     @State private var containerWidth: CGFloat = 0
     /// The cover's width over height once it loads; landscape covers are common (Bilibili, short dramas).
@@ -6781,16 +6784,11 @@ extension VideoDetailView {
             if client.site.isBilibili && BilibiliAPI.isVideo(video.id) { bilibiliMacPage } else { macDetailPage }
         }
         .navigationTitle(macPastHero ? (detail?.name ?? video.name) : "")
-        .artUnderToolbar((macPaint?.isDark ?? true) ? .dark : .light)
-        .task(id: macBackdropURL) {
-            guard let url = macBackdropURL else { macPaint = nil; return }
-            macPaint = await DiscoverPainter.shared.paint(url, headers: macBackdropHeaders)
-        }
+        // Always dark, as the comic and novel pages (#7755): the hero darkens its leading edge to 80% black under the
+        // back chevron whatever the cover, so a bright cover's light toolbar drew a black chevron on black on macOS 15,
+        // whose toolbar buttons have no platter.
+        .artUnderToolbar()
     }
-
-    /// The picture under the Mac toolbar — TMDB's backdrop, else the source's cover — the same picture the hero shows.
-    private var macBackdropURL: URL? { tmdb.details?.backdrop ?? video.poster }
-    private var macBackdropHeaders: [String: String] { tmdb.details?.backdrop == nil ? video.posterHeaders : [:] }
 
     private var bilibiliMacPage: some View {
         let current = currentVideo()
