@@ -39,6 +39,12 @@ struct LiveView: View {
                                     Label(L10n.text("Hide or Show Live TV"), systemImage: "eye.slash")
                                 }
                                 .buttonStyle(.bordered)
+                                if !store.checkablePlaylists.isEmpty {
+                                    RouteLink { LiveSourceCheckView() } label: {
+                                        Label(L10n.text("Check Live Sources"), systemImage: "checklist")
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
                                 #endif
                             }
                             // The page's full width, at its leading edge: with every playlist section folded and no
@@ -89,7 +95,12 @@ struct LiveView: View {
         .toolbar {
             // Hiding a platform, bringing one back, and adding or removing a playlist (#601, #837).
             if !store.allLiveSources.isEmpty {
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if !store.checkablePlaylists.isEmpty {
+                        RouteLink { LiveSourceCheckView() } label: { Image(systemName: "checklist") }
+                            .accessibilityLabel(L10n.text("Check Live Sources"))
+                            .accessibilityIdentifier("live.checkSources")
+                    }
                     Button(L10n.text("Edit")) { editing = true }.accessibilityIdentifier("live.edit")
                 }
             }
@@ -1093,7 +1104,7 @@ struct FavoritesView: View {
                         let track = store.favorites.liked(saved)
                         HStack(spacing: 10) {
                             // Its menu (FavoriteMenuButton) has Pin to Top and the folders here.
-                            MusicTrackRow(track: track, showsFavoriteMark: false) { store.music.play(track) }
+                            MusicTrackRow(track: track, showsFavoriteMark: false, linksByline: false) { store.music.play(track) }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             // The row's own menu has Unlike, which is how the remote removes it.
                             #if !os(tvOS)

@@ -10,6 +10,8 @@ import TVCore
     #endif
     @State private var updates = Updates()
     @State private var announcements = Announcements()
+    /// Made with the app, so a holiday's theme is on from the first frame.
+    @State private var festivals = Festivals.shared
     /// The assistant (App/Agent), shown on Watch Now and Discover once turned on in Settings.
     @State private var assistant = AssistantController()
     #if os(iOS)
@@ -27,6 +29,9 @@ import TVCore
     @State private var pluginSourceLink: LivePluginSourceLink?
     #endif
     init() {
+        // First: an Apple TV whose preferences a live plugin's channel list made too big stopped at every launch, at the
+        // first save of anything (#8059, #8064).
+        LivePluginStorage.moveLongValuesAtLaunch()
         #if os(macOS)
         // Use thin overlay scrollers app-wide. With "Show scroll bars: Always" or a mouse attached,
         // AppKit otherwise draws wide legacy scrollers that crowd poster grids and the episode rail.
@@ -109,6 +114,7 @@ import TVCore
                     #endif
                     await announcements.check()
                 }
+                .task { await festivals.check() }
                 #if os(tvOS) || os(macOS)
                 .task { BilibiliCastController.shared.start(store) }
                 .onChange(of: store.extrasUnlocked) { _, unlocked in if unlocked { BilibiliCastController.shared.start(store) } }
@@ -241,7 +247,9 @@ import TVCore
                     #if !os(macOS)
                     if phase == .background { DownloadsLifecycle.enteredBackground() }
                     if phase == .active { DownloadsLifecycle.becameActive() }
-                    if phase == .background { BackgroundMemory.enteredBackground(playing: store.playing != nil || store.music.isPlaying) }
+                    if phase == .background {
+                        BackgroundMemory.enteredBackground(playing: store.playing != nil || store.videoFloats || store.music.isPlaying)
+                    }
                     if phase == .active { BackgroundMemory.becameActive() }
                     #endif
                     #if os(iOS)
@@ -249,7 +257,7 @@ import TVCore
                     if phase == .background { FollowNotifications.scheduleBackgroundTask() }
                     #endif
                     // Apple TV and Mac sessions run for days; look again when the app comes back.
-                    if phase == .active { Task { await updates.check(); await announcements.check() } }
+                    if phase == .active { Task { await updates.check(); await announcements.check(); await festivals.check() } }
                 }
                 #if os(tvOS)
                 .preferredColorScheme(.dark)
@@ -746,7 +754,7 @@ struct MacPlaybackMenu: View {
     private static var pending: Task<Void, Never>?
 
     static func enteredBackground(playing: Bool) {
-        guard !playing, task == .invalid, EmbeddedJarHost.available || EmbeddedNodeHost.available else { return }
+        guard !playing, task == .invalid, EmbeddedJarHost.available || EmbeddedNodeHost.available || EmbeddedPythonHost.available else { return }
         let id = UIApplication.shared.beginBackgroundTask(withName: "Release plugin memory") { end(nil) }
         guard id != .invalid else { return }
         task = id
@@ -755,6 +763,10 @@ struct MacPlaybackMenu: View {
             if !Task.isCancelled { await Task.detached(priority: .utility) { EmbeddedJarHost.releaseIdle() }.value }
             // CatPawOpen bundles: each runs in a worker with its own heap, and devices of 5 GB or more keep any number.
             if !Task.isCancelled { await EmbeddedNodeHost.shared.releaseIdle() }
+            // Comic sources: a QuickJS runtime each, on its own large-stack thread (#8116).
+            if !Task.isCancelled { await MangaRuntime.shared.releaseIdle() }
+            // Python sources: one interpreter, where each source keeps its spider and the last response its proxy sent.
+            if !Task.isCancelled { await EmbeddedPythonHost.shared.releaseIdle() }
             end(id)
         }
     }

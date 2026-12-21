@@ -1,9 +1,9 @@
 import SwiftUI
 import TVCore
 import UniformTypeIdentifiers
-#if os(iOS)
+#if canImport(UIKit)
 import UIKit
-#elseif os(macOS)
+#elseif canImport(AppKit)
 import AppKit
 #endif
 
@@ -177,10 +177,10 @@ struct SourcesLibraryView: View {
                                     withAnimation(.smooth(duration: 0.4)) { proxy.scrollTo("library." + section, anchor: .top) }
                                 }
                             },
-                            refresh: store.subscriptions.isEmpty ? nil : { Task { await store.refreshSubscriptions() } })
+                            refresh: store.hasRefreshableSources ? { Task { await store.refreshSubscriptions() } } : nil)
                 .id("library.top")
                 // A failed add or refresh; a good one shows in the cards themselves.
-                if let message = store.importError { StatusNotice(text: message) }
+                if let message = store.importError { StatusNotice(text: message) } else { RefreshFailuresNotice() }
                 sections(groups: groups, collections: collections, sites: sites)
             }
             .pageContainer()
@@ -240,11 +240,11 @@ struct SourcesLibraryView: View {
         if shows(.accounts), !platformAccounts.isEmpty { accountSection }
         if shows(.live), hasLive { liveSection }
         if shows(.music), showsMusic { musicSection }
-        if shows(.manga), !MangaStore.shared.repositories.isEmpty { mangaSection }
+        if shows(.manga), hasManga { mangaSection }
         if shows(.novels), hasNovels { novelSection }
         if shows(.rss), hasFeeds { rssSection }
         // Manage holds mixed on/off actions; it belongs to everything or Subscriptions, not the switched-off view.
-        if shows(.subscriptions), !store.subscriptions.isEmpty || store.subscription != nil { manageSection(sites: sites) }
+        if shows(.subscriptions), store.hasRefreshableSources || store.subscription != nil { manageSection(sites: sites) }
     }
     #endif
 
@@ -260,7 +260,7 @@ struct SourcesLibraryView: View {
             // The overview's and the Subscriptions page's: the other pages add from their own tiles.
             if page == nil || page == .subscriptions {
             #if os(macOS)
-            if !store.subscriptions.isEmpty {
+            if store.hasRefreshableSources {
                 ToolbarItem(placement: .primaryAction) {
                     Button { Task { await store.refreshSubscriptions() } } label: {
                         Label(L10n.text("Refresh All"), systemImage: "arrow.clockwise")
@@ -346,9 +346,20 @@ struct SourcesLibraryView: View {
                 try? await Task.sleep(for: .seconds(1))
                 open { SourceCheckView() }
             }
-            // `-qaBrowseSources 1` opens the sources list with its health summary; `check` also checks every source.
+            // `-qaBrowseSources 1` opens the sources list with its health summary; `check` also checks every source;
+            // `only:<title>` opens one subscription's or group's sources, as its card does.
             if let browse = defaults.string(forKey: "qaBrowseSources") {
                 try? await Task.sleep(for: .seconds(1))
+                if browse.hasPrefix("only:") {
+                    let title = String(browse.dropFirst(5))
+                    for _ in 0..<120 where !store.sourceGroups(includeHidden: false).contains(where: { $0.title == title }) {
+                        try? await Task.sleep(for: .milliseconds(500))
+                    }
+                    if let group = store.sourceGroups(includeHidden: false).first(where: { $0.title == title }) {
+                        open { SitesView(only: group.id) }
+                    }
+                    return
+                }
                 if browse == "check" {
                     // A QA subscription is still importing at launch: wait for its sources.
                     for _ in 0..<120 where store.sourceGroups(includeHidden: false).isEmpty { try? await Task.sleep(for: .milliseconds(500)) }
@@ -387,10 +398,10 @@ struct SourcesLibraryView: View {
                 } else {
                     OverviewHeader(sites: sites, subscriptionCount: store.subscriptions.count, importing: store.importing,
                                    browse: { open { SitesView() } },
-                                   refresh: store.subscriptions.isEmpty ? nil : { Task { await store.refreshSubscriptions() } },
+                                   refresh: store.hasRefreshableSources ? { Task { await store.refreshSubscriptions() } } : nil,
                                    add: openAdd)
                     // A failed add or refresh; a good one shows on the cards themselves.
-                    if let message = store.importError { StatusNotice(text: message) }
+                    if let message = store.importError { StatusNotice(text: message) } else { RefreshFailuresNotice() }
                     overviewSubscriptions.padding(.top, OverviewMetrics.sectionGap)
                     overviewLibrary(sourceCount: sites.count).padding(.top, OverviewMetrics.sectionGap)
                 }
@@ -438,6 +449,7 @@ struct SourcesLibraryView: View {
         libraryScroll(refreshes: page == .subscriptions || page == .off) {
             switch page {
             case .subscriptions, .off:
+                RefreshFailuresNotice()
                 let groups = store.sourceGroups(includeHidden: false)
                 subscriptionSection(groups: groups, collections: libraryCollections(groups))
             case .drives: driveSection
@@ -476,7 +488,7 @@ struct SourcesLibraryView: View {
         #if os(iOS)
         // Unclipped so cards' shadows aren't cut. Refresh All by pulling, where the subscriptions show.
         if refreshes {
-            scroll.scrollClipDisabled().refreshable { if !store.subscriptions.isEmpty { await store.refreshSubscriptions() } }
+            scroll.scrollClipDisabled().refreshable { if store.hasRefreshableSources { await store.refreshSubscriptions() } }
                 .screenBackdrop()
         } else {
             scroll.scrollClipDisabled().screenBackdrop()
@@ -504,10 +516,10 @@ struct SourcesLibraryView: View {
         if !platformAccounts.isEmpty { pages.append(.accounts) }
         if hasLive { pages.append(.live) }
         if showsMusic { pages.append(.music) }
-        if !MangaStore.shared.repositories.isEmpty { pages.append(.manga) }
+        if hasManga { pages.append(.manga) }
         if hasNovels { pages.append(.novels) }
         if hasFeeds { pages.append(.rss) }
-        if !store.subscriptions.isEmpty || store.subscription != nil { pages.append(.manage) }
+        if store.hasRefreshableSources || store.subscription != nil { pages.append(.manage) }
         return pages
     }
 
@@ -660,7 +672,7 @@ struct SourcesLibraryView: View {
             let _ = store.sourceKindsRevision
             return count((CloudMusic.current?.channels.count ?? 0) + store.lxSources.count + musicExtensions.count
                          + MusicSpiders.shared.all.count + MusicOwnModel.shared.servers.count)
-        case .manga: return count(MangaStore.shared.repositories.count)
+        case .manga: return count(MangaStore.shared.repositories.isEmpty ? MangaStore.shared.sources.count : MangaStore.shared.repositories.count)
         case .novels: return count(NovelStore.shared.lists.count)
         case .rss: return count(FeedStore.shared.feeds.count)
         case .subscriptions, .off, .local, .manage: return nil
@@ -678,7 +690,7 @@ struct SourcesLibraryView: View {
         if !platformAccounts.isEmpty { kinds.append(.accounts) }
         if hasLive { kinds.append(.live) }
         if showsMusic { kinds.append(.music) }
-        if !MangaStore.shared.repositories.isEmpty { kinds.append(.manga) }
+        if hasManga { kinds.append(.manga) }
         if hasNovels { kinds.append(.novels) }
         if hasFeeds { kinds.append(.rss) }
         return kinds
@@ -686,6 +698,9 @@ struct SourcesLibraryView: View {
     /// Music's sources show while Music does, or while LX Music sources are added (they came with a subscription).
     private var showsMusic: Bool { !store.hiddenSections.contains(.music) || !store.lxSources.isEmpty }
     private var hasLive: Bool { store.extrasUnlocked || !store.livePlugins.isEmpty || !store.allLiveSources.isEmpty }
+    /// A comic source added by address or file has no source list behind it (#8342): the section, its page
+    /// and its chip keyed on lists alone, so Comic Sources vanished once one such source was installed.
+    private var hasManga: Bool { !MangaStore.shared.repositories.isEmpty || !MangaStore.shared.sources.isEmpty }
     private var hasNovels: Bool { !NovelStore.shared.lists.isEmpty || !NovelStore.shared.offers.isEmpty }
     /// RSS shows with its first feed, added with Add a Source like any other subscription (#6035).
     private var hasFeeds: Bool { !FeedStore.shared.feeds.isEmpty }
@@ -743,7 +758,7 @@ struct SourcesLibraryView: View {
             LibraryLazyGrid(items: items, minimum: LibraryMetrics.cardMin, kind: subscriptionsKind) { item in
                 switch item {
                 case .collection(let group):
-                    RouteLink { SitesView(only: group.id) } label: { CollectionCard(group: group, filedCount: group.folderID.flatMap { store.sourceFolders.folder(id: $0) }?.keys.count) }
+                    RouteLink { SitesView(only: group.id) } label: { CollectionCard(group: group, count: store.sourceCount(in: group)) }
                         .tileButton()
                         .contextMenu {
                             if let folder = group.folderID.flatMap(store.sourceFolders.folder(id:)) {
@@ -812,7 +827,7 @@ struct SourcesLibraryView: View {
     }
 
     private var refreshAllAction: (() -> Void)? {
-        if store.subscriptions.isEmpty || selecting { return nil }
+        if !store.hasRefreshableSources || selecting { return nil }
         return { Task { await store.refreshSubscriptions() } }
     }
 
@@ -1276,8 +1291,10 @@ struct SourcesLibraryView: View {
 
     private var mangaSection: some View {
         let sources = MangaStore.shared.sources
-        return LibrarySection(id: "manga", title: L10n.text("Manga"), count: MangaStore.shared.repositories.count,
-                              footer: L10n.text("Manga shows while a Venera comic source list is among your subscriptions.")) {
+        return LibrarySection(id: "manga", title: L10n.text("Manga"),
+                              count: MangaStore.shared.repositories.isEmpty ? sources.count : MangaStore.shared.repositories.count,
+                              footer: MangaStore.shared.repositories.isEmpty ? nil
+                                  : L10n.text("Manga shows while a Venera comic source list is among your subscriptions.")) {
             LibraryGrid(minimum: LibraryMetrics.rowMin) {
                 ForEach(MangaStore.shared.repositories.map(SubscriptionExtra.manga)) { extraRow($0) }
                 RouteLink { MangaSourcesView() } label: {
@@ -1419,7 +1436,7 @@ struct SourcesLibraryView: View {
                     .tileButton()
                     .accessibilityIdentifier("sources.doh")
                 }
-                if !store.subscriptions.isEmpty {
+                if store.hasRefreshableSources {
                     let mode = SubscriptionAutoUpdate(rawValue: autoUpdateInterval) ?? .off
                     let row = LibraryRow(symbol: "k-rotate-cw-green", tint: .green, title: L10n.text("Auto Update Subscriptions"),
                                          value: mode.title, choice: true)
@@ -1481,7 +1498,7 @@ struct SourcesLibraryView: View {
     }
 
     private func open<V: View>(@ViewBuilder _ page: @escaping @MainActor () -> V) {
-        let route = Route { AnyView(page()) }
+        let route = Route(page: V.self) { AnyView(page()) }
         if let openRoute { openRoute(route) } else { pushed = route }
     }
 
@@ -1879,81 +1896,6 @@ private struct LibraryGridSlot: LayoutValueKey {
     static let defaultValue = -1
 }
 
-/// What `LibraryLazyGrid` knows of its cards' heights. A class, so the layout records them as it measures without
-/// drawing the page again; it is read and written on the main thread only.
-final class LibraryGridHeights: @unchecked Sendable {
-    static let firstBuilt = 24
-    /// What is known at one column width and text size.
-    private struct Known {
-        var measured: [AnyHashable: CGFloat] = [:]
-        /// The first height measured of each kind: what the cards of that kind not built yet count as.
-        var kinds: [Int: CGFloat] = [:]
-        /// Every item's height, in the order of `ids`, kept between layouts: looking each one up again whenever a card
-        /// was built made scrolling a long list stutter. `ids` and `kinds` are kept too, so their storage can tell
-        /// whether the layout still has the same items.
-        var ids: [AnyHashable] = []
-        var kindsOfItems: [Int] = []
-        var items: [CGFloat] = []
-    }
-    /// The heights at each column width and text size the grid was laid out at: a rotation, or a window being resized,
-    /// measures again without forgetting the other widths' cards.
-    private var known: [[CGFloat]: Known] = [:]
-    /// The top of each row as last placed, then the bottom of the last one plus the spacing.
-    private(set) var tops: [CGFloat] = [0]
-    private(set) var columns = 1
-
-    /// Every item's height at `context`, after measuring the built ones (`built`: an item's index and height).
-    func heights(ids: [AnyHashable], kinds: [Int], context: [CGFloat], built: [(index: Int, height: CGFloat)]) -> [CGFloat] {
-        if known[context] == nil, known.count >= 4 { known = [:] }
-        var heights = known.removeValue(forKey: context) ?? Known()
-        defer { known[context] = heights }
-        var stale = !same(ids, heights.ids) || !same(kinds, heights.kindsOfItems)
-        for (index, height) in built where ids.indices.contains(index) {
-            let id = ids[index]
-            guard heights.measured[id] != height else { continue }
-            heights.measured[id] = height
-            if heights.kinds[kinds[index]] == nil {
-                // The first of its kind: the others not built yet count as tall as it from now on.
-                heights.kinds[kinds[index]] = height
-                stale = true
-            } else if !stale {
-                heights.items[index] = height
-            }
-        }
-        if stale {
-            let fallback = heights.kinds.values.first ?? 0
-            heights.items = ids.indices.map { heights.measured[ids[$0]] ?? heights.kinds[kinds[$0]] ?? fallback }
-            heights.ids = ids
-            heights.kindsOfItems = kinds
-        }
-        return heights.items
-    }
-
-    /// Whether two arrays are the same storage, which the copies kept here make sure no other array can be given.
-    private func same<T>(_ a: [T], _ b: [T]) -> Bool {
-        a.count == b.count && a.withUnsafeBufferPointer { x in b.withUnsafeBufferPointer { y in x.baseAddress == y.baseAddress } }
-    }
-
-    func remember(tops: [CGFloat], columns: Int) {
-        self.tops = tops
-        self.columns = columns
-    }
-
-    /// The items of the rows within a screenful of `shown`, which is in the grid's space.
-    func items(near shown: CGRect, count: Int) -> Range<Int> {
-        guard !shown.isNull, count > 0, tops.count > 1 else { return 0..<min(count, Self.firstBuilt) }
-        let margin = max(shown.height, 400)
-        let low = shown.minY - margin, high = shown.maxY + margin
-        let rows = tops.count - 1
-        // The first row that ends below `low`, and the last that starts above `high`.
-        var first = 0
-        while first < rows - 1, tops[first + 1] <= low { first += 1 }
-        var last = first
-        while last < rows - 1, tops[last + 1] < high { last += 1 }
-        return min(count, first * columns)..<min(count, (last + 1) * columns)
-    }
-}
-
 /// `LibraryGrid`'s columns and rows, for the items `LibraryLazyGrid` built; the rest take the room their heights say.
 private struct LibraryLazyGridLayout: SwiftUI.Layout {
     let minimum: CGFloat
@@ -2205,10 +2147,10 @@ private struct OverviewHeader: View {
                     if !sites.isEmpty {
                         glassButton(L10n.text("Browse"), symbol: "square.grid.2x2", id: "sources.browseAll", action: browse)
                     }
-                    if let refresh {
-                        glassButton(L10n.text("Refresh All"), symbol: "arrow.clockwise", id: "sources.header.refreshAll", action: refresh)
-                            .disabled(importing)
-                    }
+                }
+                if let refresh {
+                    glassButton(L10n.text("Refresh All"), symbol: "arrow.clockwise", id: "sources.header.refreshAll", action: refresh)
+                        .disabled(importing)
                 }
             }
         }
@@ -3062,7 +3004,7 @@ private struct CollectionCard: View {
     let group: SourceGroup
     /// A group of the viewer's own counts every source filed in it, even one whose subscription is turned off
     /// and so shows nowhere yet (#8077): the card said 0 for a group the viewer had just filled.
-    var filedCount: Int? = nil
+    let count: Int
     var body: some View {
         let ink = FocusInk(focused: focused)
         VStack(alignment: .leading, spacing: LibraryMetrics.padding * 0.85) {
@@ -3075,7 +3017,7 @@ private struct CollectionCard: View {
                 Spacer(minLength: 0)
             }
             HStack(spacing: 10) {
-                Text(L10n.text("%lld sources", filedCount ?? group.sites.count)).font(LibraryFont.subheadline.weight(.semibold)).foregroundStyle(ink.primary)
+                Text(L10n.text("%lld sources", count)).font(LibraryFont.subheadline.weight(.semibold)).foregroundStyle(ink.primary)
                 Spacer(minLength: 0)
                 #if !os(tvOS)
                 Image(systemName: "chevron.right").font(LibraryFont.footnote.weight(.semibold)).foregroundStyle(.tertiary)
@@ -3322,8 +3264,20 @@ private struct KubaiGlyph: View {
             if active { holding = true; play() }
         }
     }
+    /// Whether this artwork has a motion strip at all: most don't (49 of the catalog's stills do), and swapping
+    /// to a missing `<name>-motion` drew nothing while the row was hovered, pressed or focused (#7945). Those
+    /// icons stay on their still, as they do with Reduce Motion on.
+    private var hasMotion: Bool {
+        #if canImport(UIKit)
+        UIImage(named: name + "-motion") != nil
+        #elseif canImport(AppKit)
+        NSImage(named: name + "-motion") != nil
+        #else
+        false
+        #endif
+    }
     private func play() {
-        guard !reduceMotion, !playing else { return }
+        guard !reduceMotion, !playing, hasMotion else { return }
         playing = true
         Task { @MainActor in
             repeat {

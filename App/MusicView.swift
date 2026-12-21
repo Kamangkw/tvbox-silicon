@@ -255,6 +255,10 @@ struct MusicView: View {
             if search.query.isEmpty { await store.musicHomes.model(home).load() }
         }
         .tabTitle(L10n.text("Music"))
+        #if os(macOS)
+        // The sidebar already names the page; a title over the shelves only covers the artwork (owner, 12-20).
+        .toolbar(removing: .title)
+        #endif
         #if !os(tvOS)
         .toolbar {
             // Player Style is a row of Music Settings, not a button here too: one way in (#5218).
@@ -603,7 +607,7 @@ private struct MusicHome: View {
                     if let collection = entry.collection {
                         MusicCollectionRow(collection: collection) { library.remove(entry) }
                     } else if let track = entry.track {
-                        MusicTrackRow(track: track, removeFromHistory: { library.remove(entry) }) { store.music.play(track) }
+                        MusicTrackRow(track: track, removeFromHistory: { library.remove(entry) }, linksByline: false) { store.music.play(track) }
                     }
                 }
                 if library.history.count > 20 {
@@ -675,6 +679,9 @@ struct MusicTrackRow: View {
     var removeFromHistory: (() -> Void)?
     /// On a playlist's page: takes this song out of the playlist, from the row's menu.
     var removeFromPlaylist: (() -> Void)?
+    /// Off in playback-first lists (#8114, #8134): the artist and album under the title are plain text, so a tap there
+    /// plays the song; their pages stay in the row's menu. Search keeps the links. Apple TV's line is always plain.
+    var linksByline = true
     /// In Cached Songs: exports the saved copy from the row's menu.
     var export: (() -> Void)?
     /// On an artist's page (#7269): that artist, left out of the line under a song only they sing, which then names
@@ -752,8 +759,9 @@ struct MusicTrackRow: View {
                 Text([soloOnPage ? nil : track.displayArtistLine, number == nil ? track.displayAlbum : nil].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                 #else
-                // The artist and the album open their pages; the rest of the row plays the song. Plain text while picking.
-                MusicBylineLinks(track: track, inList: true, separator: " · ", showsArtist: !soloOnPage, showsAlbum: number == nil, linked: !picking)
+                // The artist and the album open their pages; the rest of the row plays the song. Plain text while picking, and
+                // where the list turns the links off.
+                MusicBylineLinks(track: track, inList: true, separator: " · ", showsArtist: !soloOnPage, showsAlbum: number == nil, linked: linksByline && !picking)
                     .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                 #endif
             }
@@ -999,7 +1007,7 @@ struct MusicBylineLinks: View {
     var separator = " — "
     var showsArtist = true
     var showsAlbum = true
-    /// Off: the same line as plain text, as while songs are being picked.
+    /// Off: the same line as plain text, as while songs are being picked and in playback-first lists.
     var linked = true
 
     var body: some View {
@@ -1257,7 +1265,7 @@ struct MusicArtistView: View {
                 MusicSongTable(tracks: top, picker: picker) { store.music.play(MusicQueue(tracks: tracks, start: $0, source: name)) }
                 #else
                 ForEach(Array(top.enumerated()), id: \.element.id) { index, track in
-                    MusicTrackRow(track: track, picker: picker, pickable: top, pageArtist: name) { store.music.play(MusicQueue(tracks: tracks, start: index, source: name)) }
+                    MusicTrackRow(track: track, picker: picker, pickable: top, linksByline: false, pageArtist: name) { store.music.play(MusicQueue(tracks: tracks, start: index, source: name)) }
                 }
                 #endif
                 if let releases { MusicDiscographyShelves(discography: releases) }
@@ -1415,7 +1423,7 @@ struct MusicArtistSongsView: View {
                 MusicSongTable(tracks: tracks, picker: picker) { store.music.play(MusicQueue(tracks: tracks, start: $0, source: name)) }
                 #else
                 ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
-                    MusicTrackRow(track: track, picker: picker, pickable: tracks, pageArtist: name) { store.music.play(MusicQueue(tracks: tracks, start: index, source: name)) }
+                    MusicTrackRow(track: track, picker: picker, pickable: tracks, linksByline: false, pageArtist: name) { store.music.play(MusicQueue(tracks: tracks, start: index, source: name)) }
                 }
                 #endif
             }
@@ -1563,7 +1571,7 @@ struct MusicCollectionView: View {
                 }
                 #else
                 ForEach(Array(tracks.enumerated()), id: \.offset) { index, track in
-                    MusicTrackRow(track: track, number: index + 1, picker: picker, pickable: tracks) {
+                    MusicTrackRow(track: track, number: index + 1, picker: picker, pickable: tracks, linksByline: false) {
                         store.music.play(MusicQueue(tracks: tracks, start: index, collection: collection))
                     }
                 }
@@ -1765,7 +1773,7 @@ struct MusicLikedView: View {
                         SectionHeader(title: title).padding(.top, 18).padding(.bottom, 4)
                     }
                     ForEach(group.tracks) { track in
-                        MusicTrackRow(track: track, picker: picker, pickable: tracks) {
+                        MusicTrackRow(track: track, picker: picker, pickable: tracks, linksByline: false) {
                             store.music.play(MusicQueue(tracks: tracks, start: tracks.firstIndex(of: track) ?? 0, source: Self.title))
                         }
                     }
@@ -2063,7 +2071,7 @@ struct MusicRecentlyPlayedView: View {
                         MusicCollectionRow(collection: collection) { library.remove(entry) }
                             .transition(.identity)
                     } else if let track = entry.track {
-                        MusicTrackRow(track: track, removeFromHistory: { library.remove(entry) }) { store.music.play(track) }
+                        MusicTrackRow(track: track, removeFromHistory: { library.remove(entry) }, linksByline: false) { store.music.play(track) }
                             .transition(.identity)
                     }
                 }

@@ -128,6 +128,19 @@ import AppKit
     }
 }
 
+/// Settings › Account › Audience › Show Popular Songs and Albums (#8357): on by default. Off, the Music page's
+/// two Popular on Yingxia shelves aren't shown or asked for. Read in a view's body, it redraws when the switch
+/// moves (StoredSetting's signal), as `audienceLineupsVisible` does.
+enum MusicHotShelvesSetting {
+    static let key = "music.showPopularShelves"
+}
+
+@MainActor var musicHotShelvesVisible: Bool {
+    let store = UserDefaults.standard
+    StoredSettingSignal.signal(for: MusicHotShelvesSetting.key, in: store).track()
+    return store.object(forKey: MusicHotShelvesSetting.key) == nil ? true : store.bool(forKey: MusicHotShelvesSetting.key)
+}
+
 /// The Music page's Popular Songs and Popular Albums on Yingxia: what the most people played this week. Like Popular on
 /// Yingxia on Discover, only for someone who has played something here, and left out while nobody has.
 struct MusicHotShelves: View {
@@ -135,7 +148,7 @@ struct MusicHotShelves: View {
     private let model = MusicHotModel.shared
 
     var body: some View {
-        let popular = store.music.library.history.isEmpty ? nil : model.popular
+        let popular = musicHotShelvesVisible && !store.music.library.history.isEmpty ? model.popular : nil
         VStack(alignment: .leading, spacing: 0) {
             if let songs = popular?.songs, !songs.isEmpty {
                 MusicHotSongsShelf(songs: songs).padding(.bottom, MusicBrowseMetrics.sectionSpacing)
@@ -145,7 +158,7 @@ struct MusicHotShelves: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .task { await model.load() }
+        .task(id: musicHotShelvesVisible) { if musicHotShelvesVisible { await model.load() } }
     }
 
     static var songsTitle: String { L10n.text("Popular Songs on Yingxia") }
@@ -322,7 +335,7 @@ struct MusicHotSongsPage: View {
                 Text(title).font(.largeTitle.weight(.bold)).padding(.bottom, 8)
                 #endif
                 ForEach(Array(tracks.enumerated()), id: \.offset) { index, track in
-                    MusicTrackRow(track: track, number: index + 1) { store.music.play(MusicQueue(tracks: tracks, start: index, source: title)) }
+                    MusicTrackRow(track: track, number: index + 1, linksByline: false) { store.music.play(MusicQueue(tracks: tracks, start: index, source: title)) }
                 }
             }
             .glassRowInsets()
